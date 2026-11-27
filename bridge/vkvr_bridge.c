@@ -120,6 +120,9 @@ static wrist_t chat_panel, vitals_panel;
 #define CELL_H 96
 #define ATLAS_W (ATLAS_COLS * CELL_W)
 #define ATLAS_H (((VKVR_WHEEL_MAX + ATLAS_COLS - 1) / ATLAS_COLS) * CELL_H)
+/* the image holds the cells twice: plain on top, highlighted below, so
+ * hovering only moves a quad's rect and never redraws or uploads */
+#define ATLAS_IMG_H (2 * ATLAS_H)
 #define ITEM_W_M 0.11f
 static uint32_t max_layers = 16;
 static XrSwapchain wheel_swapchain = XR_NULL_HANDLE;
@@ -529,7 +532,7 @@ static int create_game_swapchain(void)
                                             (XrSwapchainImageBaseHeader *)c->img));
     }
     sci.width = ATLAS_W;
-    sci.height = ATLAS_H;
+    sci.height = ATLAS_IMG_H;
     XR_CHECK(xrCreateSwapchain(session, &sci, &wheel_swapchain));
     for (i = 0; i < MAX_IMAGES; i++)
         wheel_images[i].type = XR_TYPE_SWAPCHAIN_IMAGE_VULKAN2_KHR;
@@ -1005,13 +1008,13 @@ static void draw_number(int n, int cx, int cy, int sc)
                     blend_px(atlas_px(x0 + i * 4 * sc + x, y0 + y), white);
 }
 
-/* Atlas cell k: a backing plate (orange when picked) with the weapon's HUD
- * icon, or its number when it has none. */
-static void draw_cell(int k, int sel)
+/* Atlas cell k: a backing plate (orange when highlighted, in the lower
+ * half) with the weapon's HUD icon, or its number when it has none. */
+static void draw_cell(int k, int hi)
 {
     const struct vkvr_icon *ic = &wheel_icons[k];
-    int cx0 = (k % ATLAS_COLS) * CELL_W, cy0 = (k / ATLAS_COLS) * CELL_H;
-    uint32_t plate = k == sel ? 0xe61e8ce6u : 0xbf1a1a1au; /* orange / dark, RGBA LE */
+    int cx0 = (k % ATLAS_COLS) * CELL_W, cy0 = (k / ATLAS_COLS) * CELL_H + (hi ? ATLAS_H : 0);
+    uint32_t plate = hi ? 0xe61e8ce6u : 0xbf1a1a1au; /* orange / dark, RGBA LE */
     int x, y, w, h;
     float sc;
 
@@ -1037,11 +1040,13 @@ static void draw_cell(int k, int sel)
                      ic->rgba + ((int)(y / sc) * ic->w + (int)(x / sc)) * 4);
 }
 
-static void wheel_draw(int sel)
+static void wheel_draw(void)
 {
     int k, n = wheel_entries();
-    for (k = 0; k < n; k++)
-        draw_cell(k, sel);
+    for (k = 0; k < n; k++) {
+        draw_cell(k, 0);
+        draw_cell(k, 1);
+    }
 }
 
 static void submit_and_wait(void)
@@ -1153,10 +1158,10 @@ static void wheel_update(void)
             __atomic_add_fetch(&shm->select_seq, 1, __ATOMIC_RELEASE);
         }
         wheel_open = 0;
-    } else if (wheel_sel != wheel_drawn) {
-        wheel_draw(wheel_sel);
-        image_upload(wheel_swapchain, wheel_images, ATLAS_W, ATLAS_H);
-        wheel_drawn = wheel_sel;
+    } else if (wheel_drawn == -2) { /* once per opening */
+        wheel_draw();
+        image_upload(wheel_swapchain, wheel_images, ATLAS_W, ATLAS_IMG_H);
+        wheel_drawn = 0;
     }
 }
 
@@ -1166,7 +1171,7 @@ static void create_wheel_buffer(void)
     VkMemoryRequirements mr;
     VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
 
-    bci.size = ATLAS_W * ATLAS_H * 4;
+    bci.size = ATLAS_W * ATLAS_IMG_H * 4;
     bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     VK_CHECK(vkCreateBuffer(vk_device, &bci, NULL, &wheel_buf));
     vkGetBufferMemoryRequirements(vk_device, wheel_buf, &mr);
@@ -1322,7 +1327,8 @@ static void frame(void)
                 q->eyeVisibility = XR_EYE_VISIBILITY_BOTH;
                 q->subImage.swapchain = wheel_swapchain;
                 q->subImage.imageRect.offset.x = (k % ATLAS_COLS) * CELL_W;
-                q->subImage.imageRect.offset.y = (k / ATLAS_COLS) * CELL_H;
+                q->subImage.imageRect.offset.y =
+                    (k / ATLAS_COLS) * CELL_H + (k == wheel_sel ? ATLAS_H : 0);
                 q->subImage.imageRect.extent.width = CELL_W;
                 q->subImage.imageRect.extent.height = CELL_H;
                 q->pose = pose_mul(wheel_pose, off);

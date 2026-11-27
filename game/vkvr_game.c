@@ -97,6 +97,7 @@ static float vm_mat[16];          /* viewmodel: head eye space -> hand */
 
 static int select_init;
 static uint32_t select_seen;
+static int select_id; /* weapon picked on the wheel, for the next usercmd */
 
 /* game units per metre (GoldSrc: about one unit per inch) */
 #define UNITS_PER_M 39.37f
@@ -625,7 +626,7 @@ void vkx_view(float *p)
         select_init = 1;
     } else if (seq != select_seen) {
         select_seen = seq;
-        weapons_select(s->select_list, s->select_index);
+        select_id = weapons_select(s->select_list, s->select_index);
     }
 
     /* OpenXR LOCAL space: -Z forward, +Y up, +X right (x,y,z,w quaternion) */
@@ -784,6 +785,7 @@ void vkx_view(float *p)
 #define UC_SIDEMOVE 20
 #define UC_BUTTONS 30
 #define UC_IMPULSE 32
+#define UC_WEAPONSELECT 33
 #define STICK_SPEED 400.0f /* cl_forwardspeed; the server clamps to maxspeed */
 
 void vkx_create_move(float frametime, void *cmd, int active)
@@ -837,5 +839,8 @@ void vkx_create_move(float frametime, void *cmd, int active)
     if ((ctl_buttons & VKVR_BTN_FLASHLIGHT) &&
         !(ctl_prev_buttons & VKVR_BTN_FLASHLIGHT) && !c[UC_IMPULSE])
         c[UC_IMPULSE] = 100; /* flashlight toggle */
+    if (select_id && select_id < 256) /* switch now, as the game's own menu does */
+        c[UC_WEAPONSELECT] = (unsigned char)select_id;
+    select_id = 0;
     ctl_prev_buttons = ctl_buttons;
 }

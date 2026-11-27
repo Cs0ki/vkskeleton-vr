@@ -362,12 +362,12 @@ void weapons_reset_publish(void)
     changed = 1;
 }
 
-void weapons_select(uint32_t list, uint32_t index)
+int weapons_select(uint32_t list, uint32_t index)
 {
     char c[80];
 
     if (!engine)
-        return;
+        return 0;
     if (list == 0) { /* numbered wheel: the game's slot command */
         if (index < VKVR_SLOTS) {
             snprintf(c, sizeof(c), "slot%u", index + 1);
@@ -375,5 +375,7 @@ void weapons_select(uint32_t list, uint32_t index)
         }
     } else if (list == list_seq && (int)index < list_count) {
         ((fn_cmd)engine[ENG_SERVER_CMD])(weap[list_ids[index]].name);
+        return list_ids[index];
     }
+    return 0;
 }
