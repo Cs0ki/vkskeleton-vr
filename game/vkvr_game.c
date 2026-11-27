@@ -1,0 +1,428 @@
+/*
+ * vkvr game module (32-bit) — linked with the vkskeleton renderer into
+ * vkskeleton-vr.so.  Implements the renderer's vkx hooks (vkskeleton/src/vkx.h):
+ *
+ *  - frame end (render side): connect to vkvr-bridge, import its shared frame
+ *    images, copy each finished frame into a free one and publish it once its
+ *    fence has signalled;
+ *  - view (game thread): head orientation from the headset drives the camera
+ *    (yaw relative to the first pose, added to the mouse-driven body yaw).
+ *
+ * Milestone 2: mono, 3DoF.  Protocol: ../common/vkvr_proto.h
+ */
+#define _GNU_SOURCE
+#include "vkx.h"
+#include "../common/vkvr_proto.h"
+
+#include <dlfcn.h>
+#include <errno.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
+
+static VkPhysicalDevice g_physdev;
+static VkDevice g_device;
+static uint32_t g_family;
+static PFN_vkCreateImage p_CreateImage;
+static PFN_vkDestroyImage p_DestroyImage;
+static PFN_vkAllocateMemory p_AllocateMemory;
+static PFN_vkFreeMemory p_FreeMemory;
+static PFN_vkBindImageMemory p_BindImageMemory;
+static PFN_vkCmdPipelineBarrier p_CmdPipelineBarrier;
+static PFN_vkCmdBlitImage p_CmdBlitImage;
+static PFN_vkGetFenceStatus p_GetFenceStatus;
+static PFN_vkGetPhysicalDeviceProperties2 p_GetPhysicalDeviceProperties2;
+
+/* connection (render side) */
+static int sock_fd = -1;
+static struct vkvr_shm *shm;
+static uint32_t img_w, img_h;
+static VkImage img[VKVR_IMAGES];
+static VkDeviceMemory mem[VKVR_IMAGES];
+static double next_attempt;
+static unsigned frame_no, retire_at; /* imported images are freed late */
+static int retiring;
+
+/* frame waiting for its fence before being published */
+static uint32_t pend_idx = VKVR_NONE;
+static VkFence pend_fence;
+static float pend_q[4], pend_p[3], pend_tan[4];
+
+/* head pose the current game frame was rendered with (game thread) */
+static volatile int frame_pose_valid;
+static float frame_q[4], frame_p[3];
+static int yaw0_set;
+static float yaw0;
+
+static void vlog(const char *msg) { fprintf(stderr, "vkvr: %s\n", msg); }
+
+const char *const *vkx_device_extensions(void)
+{
+    static const char *exts[] = {VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME, NULL};
+    return exts;
+}
+
+void vkx_on_device(VkInstance instance, VkPhysicalDevice physdev,
+                   VkDevice device, VkQueue queue, uint32_t queue_family,
+                   PFN_vkGetDeviceProcAddr gdpa)
+{
+    void *lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_NOLOAD);
+    PFN_vkGetInstanceProcAddr gipa =
+        lib ? (PFN_vkGetInstanceProcAddr)dlsym(lib, "vkGetInstanceProcAddr") : NULL;
+
+    (void)queue;
+    g_physdev = physdev;
+    g_device = device;
+    g_family = queue_family;
+#define LOAD(name) p_##name = (PFN_vk##name)gdpa(device, "vk" #name)
+    LOAD(CreateImage);
+    LOAD(DestroyImage);
+    LOAD(AllocateMemory);
+    LOAD(FreeMemory);
+    LOAD(BindImageMemory);
+    LOAD(CmdPipelineBarrier);
+    LOAD(CmdBlitImage);
+    LOAD(GetFenceStatus);
+#undef LOAD
+    if (gipa)
+        p_GetPhysicalDeviceProperties2 = (PFN_vkGetPhysicalDeviceProperties2)gipa(
+            instance, "vkGetPhysicalDeviceProperties2");
+    vlog("module loaded; waiting for vkvr-bridge");
+}
+
+static double now_s(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec * 1e-9;
+}
+
+static void free_images(void)
+{
+    uint32_t i;
+    for (i = 0; i < VKVR_IMAGES; i++) {
+        if (img[i])
+            p_DestroyImage(g_device, img[i], NULL);
+        if (mem[i])
+            p_FreeMemory(g_device, mem[i], NULL);
+        img[i] = VK_NULL_HANDLE;
+        mem[i] = VK_NULL_HANDLE;
+    }
+}
+
+/* Stop using the bridge; GPU resources are freed a few frames later, after
+ * any frame still in flight that references them. */
+static void disconnect(const char *why)
+{
+    if (sock_fd >= 0)
+        close(sock_fd);
+    sock_fd = -1;
+    if (shm)
+        munmap(shm, sizeof(*shm));
+    shm = NULL;
+    pend_idx = VKVR_NONE;
+    frame_pose_valid = 0;
+    yaw0_set = 0;
+    retiring = 1;
+    retire_at = frame_no + 4; /* > FRAMES_IN_FLIGHT */
+    next_attempt = now_s() + 2.0;
+    vlog(why);
+}
+
+static int import_image(uint32_t i, int fd, const struct vkvr_setup *su)
+{
+    VkExternalMemoryImageCreateInfo emi = {
+        VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO};
+    VkImageCreateInfo ici = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    VkImportMemoryFdInfoKHR imp = {VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR};
+    VkMemoryDedicatedAllocateInfo dai = {
+        VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
+    VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+
+    emi.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+    ici.pNext = &emi;
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = (VkFormat)su->format;
+    ici.extent.width = su->width;
+    ici.extent.height = su->height;
+    ici.extent.depth = 1;
+    ici.mipLevels = 1;
+    ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (p_CreateImage(g_device, &ici, NULL, &img[i]) != VK_SUCCESS) {
+        close(fd);
+        return 0;
+    }
+    imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+    imp.fd = fd;
+    dai.image = img[i];
+    imp.pNext = &dai;
+    mai.pNext = &imp;
+    /* same GPU and driver (UUID checked): the exporter's memory type index
+     * is valid here too */
+    mai.allocationSize = su->mem_size[i];
+    mai.memoryTypeIndex = su->mem_type_index[i];
+    if (p_AllocateMemory(g_device, &mai, NULL, &mem[i]) != VK_SUCCESS) {
+        close(fd); /* ownership only moves on success */
+        return 0;
+    }
+    return p_BindImageMemory(g_device, img[i], mem[i], 0) == VK_SUCCESS;
+}
+
+static void try_connect(VkExtent2D extent)
+{
+    struct sockaddr_un addr;
+    socklen_t addr_len = vkvr_socket_addr(&addr);
+    struct vkvr_hello hello = {VKVR_MAGIC, VKVR_VERSION, extent.width, extent.height};
+    struct vkvr_setup su;
+    int fds[1 + VKVR_IMAGES];
+    char cbuf[CMSG_SPACE(sizeof(fds))];
+    struct iovec iov = {&su, sizeof(su)};
+    struct msghdr msg = {0};
+    struct cmsghdr *cm;
+    struct timeval tv = {3, 0};
+    VkPhysicalDeviceIDProperties idp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+    VkPhysicalDeviceProperties2 pp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+    uint32_t i, nfds;
+    int ok = 1;
+
+    next_attempt = now_s() + 2.0;
+    sock_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (sock_fd < 0)
+        return;
+    if (connect(sock_fd, (struct sockaddr *)&addr, addr_len) < 0) {
+        close(sock_fd); /* bridge not running: retry later, silently */
+        sock_fd = -1;
+        return;
+    }
+    setsockopt(sock_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    if (send(sock_fd, &hello, sizeof(hello), MSG_NOSIGNAL) != (ssize_t)sizeof(hello)) {
+        disconnect("bridge handshake failed (send)");
+        return;
+    }
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cbuf;
+    msg.msg_controllen = sizeof(cbuf);
+    if (recvmsg(sock_fd, &msg, MSG_WAITALL | MSG_CMSG_CLOEXEC) != (ssize_t)sizeof(su)) {
+        disconnect("bridge handshake failed (recv)");
+        return;
+    }
+    cm = CMSG_FIRSTHDR(&msg);
+    nfds = cm && cm->cmsg_type == SCM_RIGHTS
+               ? (uint32_t)((cm->cmsg_len - CMSG_LEN(0)) / sizeof(int)) : 0;
+    if (nfds != 1 + VKVR_IMAGES) {
+        disconnect("bridge sent no image handles");
+        return;
+    }
+    memcpy(fds, CMSG_DATA(cm), sizeof(fds));
+    if (su.magic != VKVR_MAGIC || su.version != VKVR_VERSION ||
+        su.image_count != VKVR_IMAGES || su.width != extent.width ||
+        su.height != extent.height)
+        ok = 0;
+    if (ok && p_GetPhysicalDeviceProperties2) {
+        pp.pNext = &idp;
+        p_GetPhysicalDeviceProperties2(g_physdev, &pp);
+        if (memcmp(idp.deviceUUID, su.device_uuid, 16))
+            ok = 0; /* different GPU: images cannot be shared */
+    }
+    if (ok) {
+        shm = mmap(NULL, sizeof(*shm), PROT_READ | PROT_WRITE, MAP_SHARED, fds[0], 0);
+        if (shm == MAP_FAILED || shm->magic != VKVR_MAGIC)
+            shm = NULL, ok = 0;
+    }
+    close(fds[0]);
+    for (i = 0; i < VKVR_IMAGES; i++) {
+        if (ok)
+            ok = import_image(i, fds[1 + i], &su);
+        else
+            close(fds[1 + i]);
+    }
+    if (!ok) {
+        free_images();
+        disconnect("bridge setup rejected (version/size/GPU mismatch)");
+        retiring = 0; /* nothing was used by any frame yet */
+        return;
+    }
+    img_w = su.width;
+    img_h = su.height;
+    vlog("connected to vkvr-bridge");
+}
+
+static void barrier(VkCommandBuffer cb, VkImage image, VkImageLayout from,
+                    VkImageLayout to, uint32_t src_family, uint32_t dst_family,
+                    VkAccessFlags sa, VkAccessFlags da, VkPipelineStageFlags ss,
+                    VkPipelineStageFlags ds)
+{
+    VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    b.oldLayout = from;
+    b.newLayout = to;
+    b.srcAccessMask = sa;
+    b.dstAccessMask = da;
+    b.srcQueueFamilyIndex = src_family;
+    b.dstQueueFamilyIndex = dst_family;
+    b.image = image;
+    b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    b.subresourceRange.levelCount = 1;
+    b.subresourceRange.layerCount = 1;
+    p_CmdPipelineBarrier(cb, ss, ds, 0, 0, NULL, 0, NULL, 1, &b);
+}
+
+static void publish_pending(void)
+{
+    if (pend_idx == VKVR_NONE || !shm ||
+        p_GetFenceStatus(g_device, pend_fence) != VK_SUCCESS)
+        return; /* GPU not done yet; the next frame checks again */
+    __atomic_add_fetch(&shm->frame_seq, 1, __ATOMIC_ACQ_REL);
+    memcpy(shm->frame_q, pend_q, sizeof(pend_q));
+    memcpy(shm->frame_p, pend_p, sizeof(pend_p));
+    memcpy(shm->fov_tan, pend_tan, sizeof(pend_tan));
+    shm->frame_count++;
+    __atomic_store_n(&shm->latest, pend_idx, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&shm->frame_seq, 1, __ATOMIC_ACQ_REL);
+    pend_idx = VKVR_NONE;
+}
+
+void vkx_frame_end(VkCommandBuffer cb, VkImage swap_image, VkFormat format,
+                   VkExtent2D extent, VkFence fence, const float proj_tan[4])
+{
+    uint32_t latest, in_use, k, idx = VKVR_NONE;
+    VkImageBlit blit = {0};
+
+    (void)format;
+    frame_no++;
+    if (retiring && frame_no >= retire_at) {
+        free_images();
+        retiring = 0;
+    }
+    if (!shm) {
+        if (!retiring && now_s() >= next_attempt && p_GetFenceStatus)
+            try_connect(extent);
+        if (!shm)
+            return;
+    }
+    {
+        char c;
+        ssize_t n = recv(sock_fd, &c, 1, MSG_DONTWAIT);
+        if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
+            disconnect("bridge closed the connection");
+            return;
+        }
+    }
+    if (extent.width != img_w || extent.height != img_h) {
+        disconnect("window resized; reconnecting to the bridge");
+        return;
+    }
+    publish_pending();
+    if (pend_idx != VKVR_NONE || !frame_pose_valid)
+        return; /* previous copy still in flight, or no head pose yet */
+
+    latest = __atomic_load_n(&shm->latest, __ATOMIC_ACQUIRE);
+    in_use = __atomic_load_n(&shm->in_use, __ATOMIC_ACQUIRE);
+    for (k = 0; k < VKVR_IMAGES; k++)
+        if (k != latest && k != in_use) {
+            idx = k;
+            break;
+        }
+    if (idx == VKVR_NONE)
+        return;
+
+    barrier(cb, swap_image, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_QUEUE_FAMILY_IGNORED,
+            VK_QUEUE_FAMILY_IGNORED, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+            VK_ACCESS_TRANSFER_READ_BIT,
+            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT);
+    barrier(cb, img[idx], VK_IMAGE_LAYOUT_UNDEFINED,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_QUEUE_FAMILY_IGNORED,
+            VK_QUEUE_FAMILY_IGNORED, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    blit.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    blit.srcSubresource.layerCount = 1;
+    blit.dstSubresource = blit.srcSubresource;
+    blit.srcOffsets[1].x = blit.dstOffsets[1].x = (int32_t)img_w;
+    blit.srcOffsets[1].y = blit.dstOffsets[1].y = (int32_t)img_h;
+    blit.srcOffsets[1].z = blit.dstOffsets[1].z = 1;
+    /* blit, not copy: converts the swapchain's BGRA to the shared RGBA */
+    p_CmdBlitImage(cb, swap_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, img[idx],
+                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
+                   VK_FILTER_NEAREST);
+    /* hand the image to the bridge (another process = external queue) */
+    barrier(cb, img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            VK_IMAGE_LAYOUT_GENERAL, g_family, VK_QUEUE_FAMILY_EXTERNAL,
+            VK_ACCESS_TRANSFER_WRITE_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+    barrier(cb, swap_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_QUEUE_FAMILY_IGNORED,
+            VK_QUEUE_FAMILY_IGNORED, VK_ACCESS_TRANSFER_READ_BIT, 0,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+
+    /* shortcut: with VKSKELETON_RENDER_THREAD=1 the pose may be one game
+     * frame newer than the image; snapshot it per frame if that shows. */
+    pend_idx = idx;
+    pend_fence = fence;
+    memcpy(pend_q, frame_q, sizeof(pend_q));
+    memcpy(pend_p, frame_p, sizeof(pend_p));
+    memcpy(pend_tan, proj_tan, sizeof(pend_tan));
+}
+
+static float rad2deg(float r) { return r * (180.0f / (float)M_PI); }
+
+void vkx_view(float *p)
+{
+    struct vkvr_shm *s = shm;
+    float q[4], pos[3], yaw, pitch, roll, sy, cy, sp, cp, sr, cr;
+    uint32_t seq;
+
+    if (!s || !s->pose_valid)
+        return;
+    do {
+        seq = __atomic_load_n(&s->pose_seq, __ATOMIC_ACQUIRE);
+        memcpy(q, s->pose_q, sizeof(q));
+        memcpy(pos, s->pose_p, sizeof(pos));
+    } while ((seq & 1) || seq != __atomic_load_n(&s->pose_seq, __ATOMIC_ACQUIRE));
+
+    /* OpenXR LOCAL space: -Z forward, +Y up, +X right (x,y,z,w quaternion) */
+    yaw = atan2f(2.0f * (q[3] * q[1] + q[0] * q[2]),
+                 1.0f - 2.0f * (q[0] * q[0] + q[1] * q[1]));
+    pitch = asinf(fmaxf(-1.0f, fminf(1.0f, 2.0f * (q[3] * q[0] - q[1] * q[2]))));
+    roll = atan2f(2.0f * (q[3] * q[2] + q[0] * q[1]),
+                  1.0f - 2.0f * (q[0] * q[0] + q[2] * q[2]));
+    if (!yaw0_set) {
+        yaw0 = yaw; /* the first pose faces where the player faces */
+        yaw0_set = 1;
+    }
+    /* GoldSrc: pitch positive = down, yaw positive = left, roll positive =
+     * tilt right; the mouse still turns the body (p[4]). */
+    p[3] = -rad2deg(pitch);
+    p[4] = p[4] + rad2deg(yaw - yaw0);
+    p[5] = -rad2deg(roll);
+    sy = sinf(p[4] * (float)M_PI / 180.0f);
+    cy = cosf(p[4] * (float)M_PI / 180.0f);
+    sp = sinf(p[3] * (float)M_PI / 180.0f);
+    cp = cosf(p[3] * (float)M_PI / 180.0f);
+    sr = sinf(p[5] * (float)M_PI / 180.0f);
+    cr = cosf(p[5] * (float)M_PI / 180.0f);
+    /* AngleVectors (GoldSrc) */
+    p[6] = cp * cy;
+    p[7] = cp * sy;
+    p[8] = -sp;
+    p[9] = -sr * sp * cy + cr * sy;
+    p[10] = -sr * sp * sy - cr * cy;
+    p[11] = -sr * cp;
+    p[12] = cr * sp * cy + sr * sy;
+    p[13] = cr * sp * sy - sr * cy;
+    p[14] = cr * cp;
+
+    memcpy(frame_q, q, sizeof(frame_q));
+    memcpy(frame_p, pos, sizeof(frame_p));
+    frame_pose_valid = 1;
+}

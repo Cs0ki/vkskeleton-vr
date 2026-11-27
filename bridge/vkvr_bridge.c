@@ -1,21 +1,27 @@
 /*
- * vkvr-bridge — milestone 1 (M1)
+ * vkvr-bridge — 64-bit OpenXR side of vkskeleton-vr (milestone 2).
  *
- * 64-bit OpenXR client: creates a Vulkan-backed OpenXR session, shows a
- * per-eye test pattern in the headset and logs the head pose once a second.
- * Later milestones add the shared eye images and pose channel to the game.
+ * Runs the OpenXR session (WiVRn / any runtime with XR_KHR_vulkan_enable2),
+ * publishes the head pose to the game and shows the game's frames in the
+ * headset.  The game (32-bit, vkskeleton-vr.so) connects over a Unix socket;
+ * see common/vkvr_proto.h.
  *
- *   ./build/vkvr-bridge            run until Ctrl-C (or the runtime exits)
+ * M2 is mono: both eyes show the same game image, placed with the game's
+ * field of view at the head pose it was rendered with (the runtime
+ * reprojects).  Stereo and 6DoF parallax follow in M3.
  *
- * The pattern is a checkerboard tinted red (left eye) / blue (right eye) with
- * a white centre cross; it flashes once per second.  It is head-locked on
- * purpose in M1; head tracking is checked through the log.
+ *   ./build/vkvr-bridge        start before the game; Ctrl-C to quit
  */
+#define _GNU_SOURCE
 #define XR_USE_GRAPHICS_API_VULKAN
 #include <vulkan/vulkan.h>
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
 
+#include "../common/vkvr_proto.h"
+
+#include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -23,7 +29,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <time.h>
+#include <unistd.h>
 
 #define MAX_IMAGES 8
 
@@ -54,13 +64,6 @@ static void die(const char *fmt, ...)
             die("%s failed (%d)", #call, (int)r_);                            \
     } while (0)
 
-typedef struct {
-    XrSwapchain swapchain;
-    uint32_t width, height;
-    uint32_t image_count;
-    XrSwapchainImageVulkan2KHR images[MAX_IMAGES];
-} eye_t;
-
 static XrInstance instance;
 static XrSystemId system_id;
 static XrSession session;
@@ -73,24 +76,23 @@ static uint32_t vk_queue_family;
 static VkCommandPool cmd_pool;
 static VkCommandBuffer cmd;
 static VkFence fence;
-static VkBuffer staging[2];
-static VkDeviceMemory staging_mem[2];
-static eye_t eyes[2];
-static VkFormat color_format;
+static PFN_vkGetMemoryFdKHR p_vkGetMemoryFdKHR;
 static int session_running;
 
-static uint32_t find_memory(uint32_t bits, VkMemoryPropertyFlags want)
-{
-    VkPhysicalDeviceMemoryProperties mp;
-    uint32_t i;
-    vkGetPhysicalDeviceMemoryProperties(vk_physdev, &mp);
-    for (i = 0; i < mp.memoryTypeCount; i++)
-        if ((bits & (1u << i)) &&
-            (mp.memoryTypes[i].propertyFlags & want) == want)
-            return i;
-    die("no suitable memory type");
-    return 0;
-}
+/* ---- game connection state ---- */
+static int listen_fd = -1, client_fd = -1;
+static struct vkvr_shm *shm;
+static int shm_fd = -1;
+static uint32_t game_w, game_h;
+static VkImage frame_img[VKVR_IMAGES];
+static VkDeviceMemory frame_mem[VKVR_IMAGES];
+static XrSwapchain swapchain = XR_NULL_HANDLE;
+static uint32_t swap_count;
+static XrSwapchainImageVulkan2KHR swap_images[MAX_IMAGES];
+static VkFormat swap_format;
+static int have_frame; /* at least one frame published since connect */
+
+/* ---------------------------------------------------------------- OpenXR */
 
 static void create_instance(void)
 {
@@ -101,29 +103,26 @@ static void create_instance(void)
     XrSystemProperties sp = {XR_TYPE_SYSTEM_PROPERTIES};
 
     strcpy(ci.applicationInfo.applicationName, "vkvr-bridge");
-    ci.applicationInfo.applicationVersion = 1;
+    ci.applicationInfo.applicationVersion = 2;
     strcpy(ci.applicationInfo.engineName, "vkskeleton");
     ci.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 0);
     ci.enabledExtensionCount = 1;
     ci.enabledExtensionNames = exts;
     if (XR_FAILED(xrCreateInstance(&ci, &instance)))
-        die("xrCreateInstance failed: is an OpenXR runtime active? "
-            "(SteamVR: Settings -> Developer -> Set SteamVR as OpenXR runtime)");
+        die("xrCreateInstance failed: is an OpenXR runtime active "
+            "(WiVRn server running)?");
     xrGetInstanceProperties(instance, &ip);
-    printf("runtime: %s %u.%u.%u\n", ip.runtimeName,
-           XR_VERSION_MAJOR(ip.runtimeVersion),
-           XR_VERSION_MINOR(ip.runtimeVersion),
-           XR_VERSION_PATCH(ip.runtimeVersion));
-
+    printf("runtime: %s\n", ip.runtimeName);
     sgi.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
     if (XR_FAILED(xrGetSystem(instance, &sgi, &system_id)))
-        die("no headset found (is ALVR connected and SteamVR running?)");
+        die("no headset found (is the Quest connected to WiVRn?)");
     xrGetSystemProperties(instance, system_id, &sp);
     printf("system: %s\n", sp.systemName);
 }
 
 static void create_vulkan(void)
 {
+    static const char *dev_exts[] = {VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME};
     PFN_xrGetVulkanGraphicsRequirements2KHR get_reqs;
     PFN_xrCreateVulkanInstanceKHR create_vk_instance;
     PFN_xrGetVulkanGraphicsDevice2KHR get_vk_device;
@@ -132,8 +131,7 @@ static void create_vulkan(void)
         XR_TYPE_GRAPHICS_REQUIREMENTS_VULKAN2_KHR};
     VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO};
     VkInstanceCreateInfo vici = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
-    XrVulkanInstanceCreateInfoKHR xvici = {
-        XR_TYPE_VULKAN_INSTANCE_CREATE_INFO_KHR};
+    XrVulkanInstanceCreateInfoKHR xvici = {XR_TYPE_VULKAN_INSTANCE_CREATE_INFO_KHR};
     XrVulkanGraphicsDeviceGetInfoKHR gdgi = {
         XR_TYPE_VULKAN_GRAPHICS_DEVICE_GET_INFO_KHR};
     float prio = 1.0f;
@@ -167,7 +165,6 @@ static void create_vulkan(void)
     XR_CHECK(create_vk_instance(instance, &xvici, &vk_instance, &vr));
     if (vr != VK_SUCCESS)
         die("vkCreateInstance (via OpenXR) failed (%d)", (int)vr);
-
     gdgi.systemId = system_id;
     gdgi.vulkanInstance = vk_instance;
     XR_CHECK(get_vk_device(instance, &gdgi, &vk_physdev));
@@ -181,12 +178,13 @@ static void create_vulkan(void)
         }
     if (vk_queue_family == ~0u)
         die("no graphics queue");
-
     qci.queueFamilyIndex = vk_queue_family;
     qci.queueCount = 1;
     qci.pQueuePriorities = &prio;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
+    dci.enabledExtensionCount = 1;
+    dci.ppEnabledExtensionNames = dev_exts;
     xdci.systemId = system_id;
     xdci.pfnGetInstanceProcAddr = vkGetInstanceProcAddr;
     xdci.vulkanPhysicalDevice = vk_physdev;
@@ -195,6 +193,10 @@ static void create_vulkan(void)
     if (vr != VK_SUCCESS)
         die("vkCreateDevice (via OpenXR) failed (%d)", (int)vr);
     vkGetDeviceQueue(vk_device, vk_queue_family, 0, &vk_queue);
+    p_vkGetMemoryFdKHR =
+        (PFN_vkGetMemoryFdKHR)vkGetDeviceProcAddr(vk_device, "vkGetMemoryFdKHR");
+    if (!p_vkGetMemoryFdKHR)
+        die("vkGetMemoryFdKHR unavailable");
 
     cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     cpci.queueFamilyIndex = vk_queue_family;
@@ -216,11 +218,9 @@ static void create_session(void)
     binding.physicalDevice = vk_physdev;
     binding.device = vk_device;
     binding.queueFamilyIndex = vk_queue_family;
-    binding.queueIndex = 0;
     sci.next = &binding;
     sci.systemId = system_id;
     XR_CHECK(xrCreateSession(instance, &sci, &session));
-
     rsci.poseInReferenceSpace.orientation.w = 1.0f;
     rsci.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
     XR_CHECK(xrCreateReferenceSpace(session, &rsci, &local_space));
@@ -228,108 +228,263 @@ static void create_session(void)
     XR_CHECK(xrCreateReferenceSpace(session, &rsci, &view_space));
 }
 
-/* Prefer an sRGB 8-bit format; the pattern bytes are written to match it. */
-static void choose_format(void)
+/* ------------------------------------------------------- game connection */
+
+static uint32_t find_memory(uint32_t bits, VkMemoryPropertyFlags want)
+{
+    VkPhysicalDeviceMemoryProperties mp;
+    uint32_t i;
+    vkGetPhysicalDeviceMemoryProperties(vk_physdev, &mp);
+    for (i = 0; i < mp.memoryTypeCount; i++)
+        if ((bits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & want) == want)
+            return i;
+    die("no suitable memory type");
+    return 0;
+}
+
+static void open_socket(void)
+{
+    struct sockaddr_un addr;
+    socklen_t len = vkvr_socket_addr(&addr);
+
+    listen_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (listen_fd < 0)
+        die("socket: %s", strerror(errno));
+    if (bind(listen_fd, (struct sockaddr *)&addr, len) < 0 ||
+        listen(listen_fd, 1) < 0)
+        die("bind/listen @%s: %s (another vkvr-bridge running?)",
+            addr.sun_path + 1, strerror(errno));
+    printf("waiting for the game on @%s\n", addr.sun_path + 1);
+}
+
+static void disconnect_game(void)
+{
+    uint32_t i;
+
+    if (client_fd >= 0) {
+        close(client_fd);
+        client_fd = -1;
+        printf("game disconnected\n");
+    }
+    vkDeviceWaitIdle(vk_device);
+    if (swapchain != XR_NULL_HANDLE) {
+        xrDestroySwapchain(swapchain);
+        swapchain = XR_NULL_HANDLE;
+    }
+    for (i = 0; i < VKVR_IMAGES; i++) {
+        if (frame_img[i])
+            vkDestroyImage(vk_device, frame_img[i], NULL);
+        if (frame_mem[i])
+            vkFreeMemory(vk_device, frame_mem[i], NULL);
+        frame_img[i] = VK_NULL_HANDLE;
+        frame_mem[i] = VK_NULL_HANDLE;
+    }
+    if (shm) {
+        munmap(shm, sizeof(*shm));
+        shm = NULL;
+    }
+    if (shm_fd >= 0) {
+        close(shm_fd);
+        shm_fd = -1;
+    }
+    have_frame = 0;
+}
+
+/* Swapchain at the game's resolution; R8G8B8A8 so vkCmdCopyImage can copy
+ * the game's bytes unchanged (the game writes gamma-encoded values). */
+static int create_game_swapchain(void)
 {
     static const VkFormat pref[] = {VK_FORMAT_R8G8B8A8_SRGB,
-                                    VK_FORMAT_B8G8R8A8_SRGB,
-                                    VK_FORMAT_R8G8B8A8_UNORM,
-                                    VK_FORMAT_B8G8R8A8_UNORM};
+                                    VK_FORMAT_R8G8B8A8_UNORM};
+    XrSwapchainCreateInfo sci = {XR_TYPE_SWAPCHAIN_CREATE_INFO};
     int64_t fmts[64];
     uint32_t n = 0, i, k;
 
+    swap_format = VK_FORMAT_UNDEFINED;
     XR_CHECK(xrEnumerateSwapchainFormats(session, 64, &n, fmts));
-    for (k = 0; k < sizeof(pref) / sizeof(pref[0]); k++)
+    for (k = 0; k < 2 && swap_format == VK_FORMAT_UNDEFINED; k++)
         for (i = 0; i < n; i++)
-            if (fmts[i] == pref[k]) {
-                color_format = pref[k];
-                printf("swapchain format: %d\n", (int)color_format);
-                return;
-            }
-    die("no supported 8-bit RGBA swapchain format");
+            if (fmts[i] == pref[k])
+                swap_format = pref[k];
+    if (swap_format == VK_FORMAT_UNDEFINED) {
+        /* shortcut: only R8G8B8A8 swapchains (raw copy); add a blit path if a
+         * runtime offers only BGRA */
+        fprintf(stderr, "vkvr-bridge: runtime offers no R8G8B8A8 swapchain\n");
+        return 0;
+    }
+    sci.usageFlags = XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT |
+                     XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
+    sci.format = swap_format;
+    sci.sampleCount = 1;
+    sci.width = game_w;
+    sci.height = game_h;
+    sci.faceCount = 1;
+    sci.arraySize = 1;
+    sci.mipCount = 1;
+    XR_CHECK(xrCreateSwapchain(session, &sci, &swapchain));
+    for (i = 0; i < MAX_IMAGES; i++)
+        swap_images[i].type = XR_TYPE_SWAPCHAIN_IMAGE_VULKAN2_KHR;
+    XR_CHECK(xrEnumerateSwapchainImages(swapchain, MAX_IMAGES, &swap_count,
+                                        (XrSwapchainImageBaseHeader *)swap_images));
+    return 1;
 }
 
-/* Fill a host-visible buffer with this eye's checkerboard. */
-static void create_pattern(int e)
+static int send_setup(void)
 {
-    VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-    VkMemoryRequirements mr;
-    VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-    uint32_t w = eyes[e].width, h = eyes[e].height, x, y;
-    int bgr = color_format == VK_FORMAT_B8G8R8A8_SRGB ||
-              color_format == VK_FORMAT_B8G8R8A8_UNORM;
-    uint8_t *px;
+    struct vkvr_setup su = {0};
+    VkPhysicalDeviceIDProperties idp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+    VkPhysicalDeviceProperties2 pp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+    int fds[1 + VKVR_IMAGES];
+    char cbuf[CMSG_SPACE(sizeof(fds))];
+    struct iovec iov = {&su, sizeof(su)};
+    struct msghdr msg = {0};
+    struct cmsghdr *cm;
+    uint32_t i;
 
-    bci.size = (VkDeviceSize)w * h * 4;
-    bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-    VK_CHECK(vkCreateBuffer(vk_device, &bci, NULL, &staging[e]));
-    vkGetBufferMemoryRequirements(vk_device, staging[e], &mr);
-    mai.allocationSize = mr.size;
-    mai.memoryTypeIndex =
-        find_memory(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                           VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    VK_CHECK(vkAllocateMemory(vk_device, &mai, NULL, &staging_mem[e]));
-    VK_CHECK(vkBindBufferMemory(vk_device, staging[e], staging_mem[e], 0));
-    VK_CHECK(vkMapMemory(vk_device, staging_mem[e], 0, bci.size, 0,
-                         (void **)&px));
-    for (y = 0; y < h; y++) {
-        for (x = 0; x < w; x++) {
-            int check = ((x / 64) ^ (y / 64)) & 1;
-            uint8_t v = check ? 220 : 60;
-            uint8_t r = e == 0 ? v : (uint8_t)(v / 3);
-            uint8_t g = (uint8_t)(v / 2);
-            uint8_t b = e == 1 ? v : (uint8_t)(v / 3);
-            uint8_t *p = px + ((size_t)y * w + x) * 4;
-            /* centre cross so both eyes have a fixation point */
-            if ((x > w / 2 - 3 && x < w / 2 + 3) || (y > h / 2 - 3 && y < h / 2 + 3))
-                r = g = b = 255;
-            p[0] = bgr ? b : r;
-            p[1] = g;
-            p[2] = bgr ? r : b;
-            p[3] = 255;
+    shm_fd = memfd_create("vkvr-shm", MFD_CLOEXEC);
+    if (shm_fd < 0 || ftruncate(shm_fd, sizeof(*shm)) < 0)
+        return 0;
+    shm = mmap(NULL, sizeof(*shm), PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd, 0);
+    if (shm == MAP_FAILED) {
+        shm = NULL;
+        return 0;
+    }
+    memset(shm, 0, sizeof(*shm));
+    shm->magic = VKVR_MAGIC;
+    shm->version = VKVR_VERSION;
+    shm->in_use = VKVR_NONE;
+    shm->latest = VKVR_NONE;
+    fds[0] = shm_fd;
+
+    for (i = 0; i < VKVR_IMAGES; i++) {
+        VkExternalMemoryImageCreateInfo emi = {
+            VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO};
+        VkImageCreateInfo ici = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        VkMemoryRequirements mr;
+        VkExportMemoryAllocateInfo emai = {VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO};
+        VkMemoryDedicatedAllocateInfo dai = {VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
+        VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        VkMemoryGetFdInfoKHR gfi = {VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR};
+
+        emi.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+        ici.pNext = &emi;
+        ici.imageType = VK_IMAGE_TYPE_2D;
+        ici.format = VK_FORMAT_R8G8B8A8_UNORM;
+        ici.extent.width = game_w;
+        ici.extent.height = game_h;
+        ici.extent.depth = 1;
+        ici.mipLevels = 1;
+        ici.arrayLayers = 1;
+        ici.samples = VK_SAMPLE_COUNT_1_BIT;
+        ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ici.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        VK_CHECK(vkCreateImage(vk_device, &ici, NULL, &frame_img[i]));
+        vkGetImageMemoryRequirements(vk_device, frame_img[i], &mr);
+        emai.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+        dai.image = frame_img[i];
+        emai.pNext = &dai;
+        mai.pNext = &emai;
+        mai.allocationSize = mr.size;
+        mai.memoryTypeIndex =
+            find_memory(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        VK_CHECK(vkAllocateMemory(vk_device, &mai, NULL, &frame_mem[i]));
+        VK_CHECK(vkBindImageMemory(vk_device, frame_img[i], frame_mem[i], 0));
+        gfi.memory = frame_mem[i];
+        gfi.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+        VK_CHECK(p_vkGetMemoryFdKHR(vk_device, &gfi, &fds[1 + i]));
+        su.mem_size[i] = (uint32_t)mr.size;
+        su.mem_type_index[i] = mai.memoryTypeIndex;
+    }
+
+    pp.pNext = &idp;
+    vkGetPhysicalDeviceProperties2(vk_physdev, &pp);
+    su.magic = VKVR_MAGIC;
+    su.version = VKVR_VERSION;
+    su.width = game_w;
+    su.height = game_h;
+    su.format = VK_FORMAT_R8G8B8A8_UNORM;
+    su.image_count = VKVR_IMAGES;
+    memcpy(su.device_uuid, idp.deviceUUID, 16);
+
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cbuf;
+    msg.msg_controllen = sizeof(cbuf);
+    cm = CMSG_FIRSTHDR(&msg);
+    cm->cmsg_level = SOL_SOCKET;
+    cm->cmsg_type = SCM_RIGHTS;
+    cm->cmsg_len = CMSG_LEN(sizeof(fds));
+    memcpy(CMSG_DATA(cm), fds, sizeof(fds));
+    i = sendmsg(client_fd, &msg, MSG_NOSIGNAL) == (ssize_t)sizeof(su);
+    for (uint32_t k = 1; k < 1 + VKVR_IMAGES; k++)
+        close(fds[k]); /* the game holds its own copies now */
+    return (int)i;
+}
+
+/* Accept the game (non-blocking) and finish the handshake. */
+static void poll_game(void)
+{
+    struct vkvr_hello hello;
+    ssize_t n;
+
+    if (client_fd < 0) {
+        int fd = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC);
+        if (fd < 0)
+            return;
+        client_fd = fd;
+        /* the hello is sent right after connect; wait for it briefly */
+        {
+            struct timeval tv = {2, 0};
+            setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         }
+        n = recv(client_fd, &hello, sizeof(hello), MSG_WAITALL);
+        if (n != (ssize_t)sizeof(hello) || hello.magic != VKVR_MAGIC ||
+            hello.version != VKVR_VERSION || !hello.width || !hello.height ||
+            hello.width > 8192 || hello.height > 8192) {
+            fprintf(stderr, "vkvr-bridge: bad hello from game\n");
+            disconnect_game();
+            return;
+        }
+        game_w = hello.width;
+        game_h = hello.height;
+        if (!create_game_swapchain() || !send_setup()) {
+            disconnect_game();
+            return;
+        }
+        fcntl(client_fd, F_SETFL, O_NONBLOCK);
+        printf("game connected: %ux%u\n", game_w, game_h);
+        fflush(stdout);
+        return;
     }
-    vkUnmapMemory(vk_device, staging_mem[e]);
+    {
+        char c;
+        n = recv(client_fd, &c, 1, MSG_DONTWAIT);
+        if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK))
+            disconnect_game();
+    }
 }
 
-static void create_swapchains(void)
+static void write_pose(XrTime time)
 {
-    XrViewConfigurationView vcv[2] = {{XR_TYPE_VIEW_CONFIGURATION_VIEW},
-                                      {XR_TYPE_VIEW_CONFIGURATION_VIEW}};
-    uint32_t n = 0, e, i;
+    XrSpaceLocation loc = {XR_TYPE_SPACE_LOCATION};
 
-    XR_CHECK(xrEnumerateViewConfigurationViews(
-        instance, system_id, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 2, &n,
-        vcv));
-    if (n != 2)
-        die("expected 2 views, got %u", n);
-    choose_format();
-    for (e = 0; e < 2; e++) {
-        XrSwapchainCreateInfo sci = {XR_TYPE_SWAPCHAIN_CREATE_INFO};
-        eyes[e].width = vcv[e].recommendedImageRectWidth;
-        eyes[e].height = vcv[e].recommendedImageRectHeight;
-        sci.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT |
-                         XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
-        sci.format = color_format;
-        sci.sampleCount = 1;
-        sci.width = eyes[e].width;
-        sci.height = eyes[e].height;
-        sci.faceCount = 1;
-        sci.arraySize = 1;
-        sci.mipCount = 1;
-        XR_CHECK(xrCreateSwapchain(session, &sci, &eyes[e].swapchain));
-        for (i = 0; i < MAX_IMAGES; i++)
-            eyes[e].images[i].type = XR_TYPE_SWAPCHAIN_IMAGE_VULKAN2_KHR;
-        XR_CHECK(xrEnumerateSwapchainImages(
-            eyes[e].swapchain, MAX_IMAGES, &eyes[e].image_count,
-            (XrSwapchainImageBaseHeader *)eyes[e].images));
-        printf("eye %u: %ux%u, %u images\n", e, eyes[e].width, eyes[e].height,
-               eyes[e].image_count);
-        create_pattern((int)e);
-    }
+    if (!shm || XR_FAILED(xrLocateSpace(view_space, local_space, time, &loc)) ||
+        !(loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT))
+        return;
+    __atomic_add_fetch(&shm->pose_seq, 1, __ATOMIC_ACQ_REL);
+    shm->pose_q[0] = loc.pose.orientation.x;
+    shm->pose_q[1] = loc.pose.orientation.y;
+    shm->pose_q[2] = loc.pose.orientation.z;
+    shm->pose_q[3] = loc.pose.orientation.w;
+    shm->pose_p[0] = loc.pose.position.x;
+    shm->pose_p[1] = loc.pose.position.y;
+    shm->pose_p[2] = loc.pose.position.z;
+    shm->pose_valid = 1;
+    __atomic_add_fetch(&shm->pose_seq, 1, __ATOMIC_ACQ_REL);
 }
 
 static void barrier(VkImage img, VkImageLayout from, VkImageLayout to,
+                    uint32_t src_family, uint32_t dst_family,
                     VkAccessFlags sa, VkAccessFlags da,
                     VkPipelineStageFlags ss, VkPipelineStageFlags ds)
 {
@@ -338,8 +493,8 @@ static void barrier(VkImage img, VkImageLayout from, VkImageLayout to,
     b.newLayout = to;
     b.srcAccessMask = sa;
     b.dstAccessMask = da;
-    b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.srcQueueFamilyIndex = src_family;
+    b.dstQueueFamilyIndex = dst_family;
     b.image = img;
     b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     b.subresourceRange.levelCount = 1;
@@ -347,75 +502,90 @@ static void barrier(VkImage img, VkImageLayout from, VkImageLayout to,
     vkCmdPipelineBarrier(cmd, ss, ds, 0, 0, NULL, 0, NULL, 1, &b);
 }
 
-/* Copy the eye's pattern into the acquired swapchain image; flash it once a
- * second so frame progress is visible. */
-static void render_eye(int e, VkImage img, double t)
+/* Copy the game's newest frame into the swapchain.  Returns 1 and fills the
+ * pose/fov the frame was rendered with if there is a frame to show. */
+static int copy_latest_frame(XrPosef *pose, XrFovf *fov)
 {
+    XrSwapchainImageAcquireInfo ai = {XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+    XrSwapchainImageWaitInfo wi = {XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+    XrSwapchainImageReleaseInfo ri = {XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    VkBufferImageCopy copy = {0};
     VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
-    float pulse = (float)(0.5 + 0.5 * sin(t * 2.0 * M_PI));
-    VkClearColorValue band = {{pulse, pulse, pulse, 1.0f}};
-    VkImageSubresourceRange rng = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VkImageCopy region = {0};
+    uint32_t latest, seq, idx;
+    float q[4], p[3], tan[4];
 
+    if (!shm || swapchain == XR_NULL_HANDLE)
+        return 0;
+    /* claim the newest image: set in_use, then confirm it is still newest */
+    do {
+        latest = __atomic_load_n(&shm->latest, __ATOMIC_ACQUIRE);
+        if (latest >= VKVR_IMAGES)
+            return have_frame;
+        __atomic_store_n(&shm->in_use, latest, __ATOMIC_RELEASE);
+    } while (__atomic_load_n(&shm->latest, __ATOMIC_ACQUIRE) != latest);
+    do {
+        seq = __atomic_load_n(&shm->frame_seq, __ATOMIC_ACQUIRE);
+        memcpy(q, shm->frame_q, sizeof(q));
+        memcpy(p, shm->frame_p, sizeof(p));
+        memcpy(tan, shm->fov_tan, sizeof(tan));
+    } while ((seq & 1) || seq != __atomic_load_n(&shm->frame_seq, __ATOMIC_ACQUIRE));
+
+    XR_CHECK(xrAcquireSwapchainImage(swapchain, &ai, &idx));
+    wi.timeout = XR_INFINITE_DURATION;
+    XR_CHECK(xrWaitSwapchainImage(swapchain, &wi));
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     VK_CHECK(vkResetCommandBuffer(cmd, 0));
     VK_CHECK(vkBeginCommandBuffer(cmd, &bi));
-    barrier(img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-            VK_PIPELINE_STAGE_TRANSFER_BIT);
-    copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    copy.imageSubresource.layerCount = 1;
-    copy.imageExtent.width = eyes[e].width;
-    copy.imageExtent.height = eyes[e].height;
-    copy.imageExtent.depth = 1;
-    vkCmdCopyBufferToImage(cmd, staging[e], img,
-                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
-    /* Once per second the whole image flashes (vkCmdClearColorImage clears
-     * entire subresources), so frame progress is visible in the headset. */
-    if (pulse > 0.95f)
-        vkCmdClearColorImage(cmd, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                             &band, 1, &rng);
-    barrier(img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT,
-            VK_PIPELINE_STAGE_TRANSFER_BIT,
+    /* acquire the game's image from the external (game) side */
+    barrier(frame_img[latest], VK_IMAGE_LAYOUT_GENERAL,
+            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_QUEUE_FAMILY_EXTERNAL,
+            vk_queue_family, 0, VK_ACCESS_TRANSFER_READ_BIT,
+            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    barrier(swap_images[idx].image, VK_IMAGE_LAYOUT_UNDEFINED,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_QUEUE_FAMILY_IGNORED,
+            VK_QUEUE_FAMILY_IGNORED, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    region.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    region.srcSubresource.layerCount = 1;
+    region.dstSubresource = region.srcSubresource;
+    region.extent.width = game_w;
+    region.extent.height = game_h;
+    region.extent.depth = 1;
+    vkCmdCopyImage(cmd, frame_img[latest], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   swap_images[idx].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                   1, &region);
+    barrier(swap_images[idx].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_QUEUE_FAMILY_IGNORED,
+            VK_QUEUE_FAMILY_IGNORED, VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_ACCESS_COLOR_ATTACHMENT_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
     VK_CHECK(vkEndCommandBuffer(cmd));
-
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
     VK_CHECK(vkResetFences(vk_device, 1, &fence));
     VK_CHECK(vkQueueSubmit(vk_queue, 1, &si, fence));
     VK_CHECK(vkWaitForFences(vk_device, 1, &fence, VK_TRUE, UINT64_MAX));
+    __atomic_store_n(&shm->in_use, VKVR_NONE, __ATOMIC_RELEASE);
+    XR_CHECK(xrReleaseSwapchainImage(swapchain, &ri));
+
+    pose->orientation.x = q[0];
+    pose->orientation.y = q[1];
+    pose->orientation.z = q[2];
+    pose->orientation.w = q[3];
+    pose->position.x = p[0];
+    pose->position.y = p[1];
+    pose->position.z = p[2];
+    fov->angleLeft = atanf(tan[0]);
+    fov->angleRight = atanf(tan[1]);
+    fov->angleDown = atanf(tan[2]);
+    fov->angleUp = atanf(tan[3]);
+    have_frame = 1;
+    return 1;
 }
 
-static void log_head_pose(XrTime time)
-{
-    XrSpaceLocation loc = {XR_TYPE_SPACE_LOCATION};
-    XrQuaternionf q;
-    double yaw, pitch, roll;
+/* ----------------------------------------------------------- main loop */
 
-    if (XR_FAILED(xrLocateSpace(view_space, local_space, time, &loc)))
-        return;
-    if (!(loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT)) {
-        printf("head: not tracked\n");
-        return;
-    }
-    q = loc.pose.orientation;
-    /* OpenXR: -Z forward, +Y up.  Yaw about Y, pitch about X, roll about Z. */
-    yaw = atan2(2.0 * (q.w * q.y + q.x * q.z), 1.0 - 2.0 * (q.x * q.x + q.y * q.y));
-    pitch = asin(fmax(-1.0, fmin(1.0, 2.0 * (q.w * q.x - q.y * q.z))));
-    roll = atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.x * q.x + q.z * q.z));
-    printf("head: pos %+.3f %+.3f %+.3f m  yaw %+6.1f pitch %+6.1f roll %+6.1f%s\n",
-           loc.pose.position.x, loc.pose.position.y, loc.pose.position.z,
-           yaw * 180.0 / M_PI, pitch * 180.0 / M_PI, roll * 180.0 / M_PI,
-           (loc.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT)
-               ? "" : "  (position not tracked)");
-    fflush(stdout);
-}
-
-/* Returns 0 when the application should exit. */
 static int poll_events(void)
 {
     XrEventDataBuffer ev = {XR_TYPE_EVENT_DATA_BUFFER};
@@ -425,12 +595,14 @@ static int poll_events(void)
             const XrEventDataSessionStateChanged *sc =
                 (const XrEventDataSessionStateChanged *)&ev;
             printf("session state: %d\n", (int)sc->state);
+            fflush(stdout);
             if (sc->state == XR_SESSION_STATE_READY) {
                 XrSessionBeginInfo bi = {XR_TYPE_SESSION_BEGIN_INFO};
                 bi.primaryViewConfigurationType =
                     XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
                 XR_CHECK(xrBeginSession(session, &bi));
                 session_running = 1;
+                printf("session running\n");
             } else if (sc->state == XR_SESSION_STATE_STOPPING) {
                 XR_CHECK(xrEndSession(session));
                 session_running = 0;
@@ -452,44 +624,28 @@ static void frame(void)
     XrFrameState fs = {XR_TYPE_FRAME_STATE};
     XrFrameBeginInfo fbi = {XR_TYPE_FRAME_BEGIN_INFO};
     XrFrameEndInfo fei = {XR_TYPE_FRAME_END_INFO};
-    XrViewLocateInfo vli = {XR_TYPE_VIEW_LOCATE_INFO};
-    XrViewState vs = {XR_TYPE_VIEW_STATE};
-    XrView views[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
     XrCompositionLayerProjectionView pv[2] = {
         {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW},
         {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
     XrCompositionLayerProjection layer = {XR_TYPE_COMPOSITION_LAYER_PROJECTION};
     const XrCompositionLayerBaseHeader *layers[1];
-    static XrTime last_log;
-    uint32_t nviews = 0, e;
-    double t;
+    XrPosef pose;
+    XrFovf fov;
+    int e;
 
     XR_CHECK(xrWaitFrame(session, &fwi, &fs));
     XR_CHECK(xrBeginFrame(session, &fbi));
     fei.displayTime = fs.predictedDisplayTime;
     fei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
-
-    if (fs.shouldRender) {
-        vli.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
-        vli.displayTime = fs.predictedDisplayTime;
-        vli.space = local_space;
-        XR_CHECK(xrLocateViews(session, &vli, &vs, 2, &nviews, views));
-        t = (double)fs.predictedDisplayTime * 1e-9;
+    write_pose(fs.predictedDisplayTime);
+    if (fs.shouldRender && copy_latest_frame(&pose, &fov)) {
+        /* mono: both eyes show the same image from the same pose */
         for (e = 0; e < 2; e++) {
-            XrSwapchainImageAcquireInfo ai = {XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
-            XrSwapchainImageWaitInfo wi = {XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
-            XrSwapchainImageReleaseInfo ri = {XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
-            uint32_t idx;
-            XR_CHECK(xrAcquireSwapchainImage(eyes[e].swapchain, &ai, &idx));
-            wi.timeout = XR_INFINITE_DURATION;
-            XR_CHECK(xrWaitSwapchainImage(eyes[e].swapchain, &wi));
-            render_eye((int)e, eyes[e].images[idx].image, t);
-            XR_CHECK(xrReleaseSwapchainImage(eyes[e].swapchain, &ri));
-            pv[e].pose = views[e].pose;
-            pv[e].fov = views[e].fov;
-            pv[e].subImage.swapchain = eyes[e].swapchain;
-            pv[e].subImage.imageRect.extent.width = (int32_t)eyes[e].width;
-            pv[e].subImage.imageRect.extent.height = (int32_t)eyes[e].height;
+            pv[e].pose = pose;
+            pv[e].fov = fov;
+            pv[e].subImage.swapchain = swapchain;
+            pv[e].subImage.imageRect.extent.width = (int32_t)game_w;
+            pv[e].subImage.imageRect.extent.height = (int32_t)game_h;
         }
         layer.space = local_space;
         layer.viewCount = 2;
@@ -497,10 +653,6 @@ static void frame(void)
         layers[0] = (const XrCompositionLayerBaseHeader *)&layer;
         fei.layerCount = 1;
         fei.layers = layers;
-        if (fs.predictedDisplayTime - last_log >= 1000000000) {
-            last_log = fs.predictedDisplayTime;
-            log_head_pose(fs.predictedDisplayTime);
-        }
     }
     XR_CHECK(xrEndFrame(session, &fei));
 }
@@ -509,11 +661,11 @@ int main(void)
 {
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
+    signal(SIGPIPE, SIG_IGN);
     create_instance();
     create_vulkan();
     create_session();
-    create_swapchains();
-    printf("running; Ctrl-C to quit\n");
+    open_socket();
     fflush(stdout);
 
     while (poll_events()) {
@@ -521,15 +673,16 @@ int main(void)
             xrRequestExitSession(session);
             quit_requested = 0;
         }
-        if (session_running)
+        poll_game();
+        if (session_running) {
             frame();
-        else {
+        } else {
             struct timespec ts = {0, 10 * 1000 * 1000};
             nanosleep(&ts, NULL);
         }
     }
-    if (vk_device)
-        vkDeviceWaitIdle(vk_device);
+    disconnect_game();
+    close(listen_fd);
     xrDestroySession(session);
     xrDestroyInstance(instance);
     printf("exited\n");

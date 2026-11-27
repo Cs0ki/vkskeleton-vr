@@ -13,19 +13,21 @@ in a separate 64-bit helper process that shares eye images and head poses with
 the game. See [docs/DESIGN.md](docs/DESIGN.md) for the architecture and the
 milestone plan.
 
-> **Status:** milestone 1 — the 64-bit OpenXR bridge runs a stereo session on
-> the headset (test pattern) and reads 6DoF head tracking. Not connected to
-> the game yet.
+> **Status:** milestone 2 (in testing) — the game's view follows the headset
+> (3DoF) and is shown in both eyes (mono). Stereo and 6DoF parallax are M3.
 
-## Try M1
+## Build and play
 
 ```sh
-./build.sh                 # needs libvulkan-dev, libopenxr-dev
-./build/vkvr-bridge        # with WiVRn running and the Quest connected
+git submodule update --init      # the vkskeleton renderer
+./build.sh                       # build/vkvr-bridge + build/vkskeleton-vr.so
+./play_vr.sh                     # WiVRn running, Quest connected
 ```
 
-Each eye shows a tinted checkerboard (red left, blue right) that flashes once a
-second; the terminal prints the head pose once a second. Ctrl-C exits.
+`play_vr.sh` starts `vkvr-bridge` (log: `/tmp/vkvr-bridge.log`) and launches
+the game through the renderer's `play_vulkan.sh` with the VR build. Game-side
+messages (`vkvr: ...`) are in `/tmp/vk-play-stdout.log`. `./build/vkvr-bridge`
+alone shows nothing until the game connects.
 
 > **⚠️ VAC warning:** like the renderer, this hooks the game with `LD_PRELOAD`.
 > Joining VAC-secured servers with it loaded can get your account VAC-banned.
