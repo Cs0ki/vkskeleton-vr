@@ -2,13 +2,16 @@
  * vkvr game module (32-bit) — linked with the vkskeleton renderer into
  * vkskeleton-vr.so.  Implements the renderer's vkx hooks (vkskeleton/src/vkx.h):
  *
+ *  - view (game thread): the headset pose drives the camera: orientation
+ *    (yaw relative to the first pose, added to the mouse-driven body yaw)
+ *    and position (movement since the first pose, in the body's frame);
+ *  - eyes (game thread): the renderer replays each frame once per eye, side
+ *    by side, with the headset's per-eye frustum and eye offset;
  *  - frame end (render side): connect to vkvr-bridge, import its shared frame
- *    images, copy each finished frame into a free one and publish it once its
- *    fence has signalled;
- *  - view (game thread): head orientation from the headset drives the camera
- *    (yaw relative to the first pose, added to the mouse-driven body yaw).
+ *    images, copy the stereo image into a free one and publish it once its
+ *    fence has signalled.
  *
- * Milestone 2: mono, 3DoF.  Protocol: ../common/vkvr_proto.h
+ * Milestone 3: stereo, 6DoF.  Protocol: ../common/vkvr_proto.h
  */
 #define _GNU_SOURCE
 #include "vkx.h"
@@ -52,13 +55,17 @@ static int retiring;
 /* frame waiting for its fence before being published */
 static uint32_t pend_idx = VKVR_NONE;
 static VkFence pend_fence;
-static float pend_q[4], pend_p[3], pend_tan[4];
+static float pend_q[4], pend_p[3], pend_eq[2][4], pend_ep[2][3], pend_tan[2][4];
 
-/* head pose the current game frame was rendered with (game thread) */
+/* poses the current game frame was rendered with (game thread) */
 static volatile int frame_pose_valid;
 static float frame_q[4], frame_p[3];
+static float frame_eq[2][4], frame_ep[2][3], frame_tan[2][4];
 static int yaw0_set;
-static float yaw0;
+static float yaw0, pos0[3];
+
+/* game units per metre (GoldSrc: about one unit per inch) */
+#define UNITS_PER_M 39.37f
 
 static void vlog(const char *msg) { fprintf(stderr, "vkvr: %s\n", msg); }
 
@@ -225,8 +232,8 @@ static void try_connect(VkExtent2D extent)
     }
     memcpy(fds, CMSG_DATA(cm), sizeof(fds));
     if (su.magic != VKVR_MAGIC || su.version != VKVR_VERSION ||
-        su.image_count != VKVR_IMAGES || su.width != extent.width ||
-        su.height != extent.height)
+        su.image_count != VKVR_IMAGES || su.width < 2 || su.width > 8192 ||
+        !su.height || su.height > 8192)
         ok = 0;
     if (ok && p_GetPhysicalDeviceProperties2) {
         pp.pNext = &idp;
@@ -248,13 +255,13 @@ static void try_connect(VkExtent2D extent)
     }
     if (!ok) {
         free_images();
-        disconnect("bridge setup rejected (version/size/GPU mismatch)");
+        disconnect("bridge setup rejected (version/GPU mismatch: rebuild both)");
         retiring = 0; /* nothing was used by any frame yet */
         return;
     }
     img_w = su.width;
     img_h = su.height;
-    vlog("connected to vkvr-bridge");
+    fprintf(stderr, "vkvr: connected to vkvr-bridge, stereo %ux%u\n", img_w, img_h);
 }
 
 static void barrier(VkCommandBuffer cb, VkImage image, VkImageLayout from,
@@ -284,7 +291,9 @@ static void publish_pending(void)
     __atomic_add_fetch(&shm->frame_seq, 1, __ATOMIC_ACQ_REL);
     memcpy(shm->frame_q, pend_q, sizeof(pend_q));
     memcpy(shm->frame_p, pend_p, sizeof(pend_p));
-    memcpy(shm->fov_tan, pend_tan, sizeof(pend_tan));
+    memcpy(shm->frame_eye_q, pend_eq, sizeof(pend_eq));
+    memcpy(shm->frame_eye_p, pend_ep, sizeof(pend_ep));
+    memcpy(shm->frame_eye_tan, pend_tan, sizeof(pend_tan));
     shm->frame_count++;
     __atomic_store_n(&shm->latest, pend_idx, __ATOMIC_RELEASE);
     __atomic_add_fetch(&shm->frame_seq, 1, __ATOMIC_ACQ_REL);
@@ -292,12 +301,15 @@ static void publish_pending(void)
 }
 
 void vkx_frame_end(VkCommandBuffer cb, VkImage swap_image, VkFormat format,
-                   VkExtent2D extent, VkFence fence, const float proj_tan[4])
+                   VkExtent2D extent, VkFence fence, const float proj_tan[4],
+                   VkImage eye_image, VkExtent2D eye_target)
 {
     uint32_t latest, in_use, k, idx = VKVR_NONE;
     VkImageBlit blit = {0};
 
     (void)format;
+    (void)swap_image;
+    (void)proj_tan;
     frame_no++;
     if (retiring && frame_no >= retire_at) {
         free_images();
@@ -317,13 +329,9 @@ void vkx_frame_end(VkCommandBuffer cb, VkImage swap_image, VkFormat format,
             return;
         }
     }
-    if (extent.width != img_w || extent.height != img_h) {
-        disconnect("window resized; reconnecting to the bridge");
-        return;
-    }
     publish_pending();
-    if (pend_idx != VKVR_NONE || !frame_pose_valid)
-        return; /* previous copy still in flight, or no head pose yet */
+    if (!eye_image || pend_idx != VKVR_NONE)
+        return; /* no eyes this frame, or previous copy still in flight */
 
     latest = __atomic_load_n(&shm->latest, __ATOMIC_ACQUIRE);
     in_use = __atomic_load_n(&shm->in_use, __ATOMIC_ACQUIRE);
@@ -335,7 +343,8 @@ void vkx_frame_end(VkCommandBuffer cb, VkImage swap_image, VkFormat format,
     if (idx == VKVR_NONE)
         return;
 
-    barrier(cb, swap_image, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+    /* eye_image: TRANSFER_SRC_OPTIMAL, just written by the eye passes */
+    barrier(cb, eye_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
             VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_QUEUE_FAMILY_IGNORED,
             VK_QUEUE_FAMILY_IGNORED, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
             VK_ACCESS_TRANSFER_READ_BIT,
@@ -348,22 +357,21 @@ void vkx_frame_end(VkCommandBuffer cb, VkImage swap_image, VkFormat format,
     blit.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     blit.srcSubresource.layerCount = 1;
     blit.dstSubresource = blit.srcSubresource;
-    blit.srcOffsets[1].x = blit.dstOffsets[1].x = (int32_t)img_w;
-    blit.srcOffsets[1].y = blit.dstOffsets[1].y = (int32_t)img_h;
+    blit.srcOffsets[1].x = (int32_t)eye_target.width;
+    blit.srcOffsets[1].y = (int32_t)eye_target.height;
+    blit.dstOffsets[1].x = (int32_t)img_w;
+    blit.dstOffsets[1].y = (int32_t)img_h;
     blit.srcOffsets[1].z = blit.dstOffsets[1].z = 1;
-    /* blit, not copy: converts the swapchain's BGRA to the shared RGBA */
-    p_CmdBlitImage(cb, swap_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, img[idx],
+    /* blit, not copy: converts the renderer's BGRA to the shared RGBA (and
+     * scales for the frame after a bridge reconnect changed the size) */
+    p_CmdBlitImage(cb, eye_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, img[idx],
                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
-                   VK_FILTER_NEAREST);
+                   VK_FILTER_LINEAR);
     /* hand the image to the bridge (another process = external queue) */
     barrier(cb, img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
             VK_IMAGE_LAYOUT_GENERAL, g_family, VK_QUEUE_FAMILY_EXTERNAL,
             VK_ACCESS_TRANSFER_WRITE_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT,
             VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
-    barrier(cb, swap_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-            VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_QUEUE_FAMILY_IGNORED,
-            VK_QUEUE_FAMILY_IGNORED, VK_ACCESS_TRANSFER_READ_BIT, 0,
-            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
 
     /* shortcut: with VKSKELETON_RENDER_THREAD=1 the pose may be one game
      * frame newer than the image; snapshot it per frame if that shows. */
@@ -371,7 +379,43 @@ void vkx_frame_end(VkCommandBuffer cb, VkImage swap_image, VkFormat format,
     pend_fence = fence;
     memcpy(pend_q, frame_q, sizeof(pend_q));
     memcpy(pend_p, frame_p, sizeof(pend_p));
-    memcpy(pend_tan, proj_tan, sizeof(pend_tan));
+    memcpy(pend_eq, frame_eq, sizeof(pend_eq));
+    memcpy(pend_ep, frame_ep, sizeof(pend_ep));
+    memcpy(pend_tan, frame_tan, sizeof(pend_tan));
+}
+
+/* Eye views for the renderer: eye i's frustum and the transform from the
+ * game's (head) eye space into eye i's, i.e. the inverse of the eye's pose
+ * relative to the head, with the offset in game units. */
+int vkx_eyes(VkExtent2D *eye_extent, vkx_eye_t eyes[2])
+{
+    int e, r, c;
+
+    if (!shm || !frame_pose_valid || img_w < 2)
+        return 0;
+    eye_extent->width = img_w / 2;
+    eye_extent->height = img_h;
+    for (e = 0; e < 2; e++) {
+        const float *q = frame_eq[e], *t = frame_ep[e];
+        float x = q[0], y = q[1], z = q[2], w = q[3], m[3][3];
+        float *o = eyes[e].eye;
+
+        /* rotation matrix of q, row-major m[row][col] */
+        m[0][0] = 1 - 2 * (y * y + z * z); m[0][1] = 2 * (x * y - w * z); m[0][2] = 2 * (x * z + w * y);
+        m[1][0] = 2 * (x * y + w * z); m[1][1] = 1 - 2 * (x * x + z * z); m[1][2] = 2 * (y * z - w * x);
+        m[2][0] = 2 * (x * z - w * y); m[2][1] = 2 * (y * z + w * x); m[2][2] = 1 - 2 * (x * x + y * y);
+        memset(o, 0, 16 * sizeof(float));
+        /* inverse: R^T, -R^T t (column-major: o[col * 4 + row]) */
+        for (r = 0; r < 3; r++) {
+            for (c = 0; c < 3; c++)
+                o[c * 4 + r] = m[c][r];
+            o[12 + r] = -(m[0][r] * t[0] + m[1][r] * t[1] + m[2][r] * t[2]) *
+                        UNITS_PER_M;
+        }
+        o[15] = 1.0f;
+        memcpy(eyes[e].tan, frame_tan[e], sizeof(eyes[e].tan));
+    }
+    return 2;
 }
 
 static float rad2deg(float r) { return r * (180.0f / (float)M_PI); }
@@ -379,7 +423,8 @@ static float rad2deg(float r) { return r * (180.0f / (float)M_PI); }
 void vkx_view(float *p)
 {
     struct vkvr_shm *s = shm;
-    float q[4], pos[3], yaw, pitch, roll, sy, cy, sp, cp, sr, cr;
+    float q[4], pos[3], eq[2][4], ep[2][3], tan[2][4];
+    float yaw, pitch, roll, sy, cy, sp, cp, sr, cr, body, dx, dy, dz, fwd, right;
     uint32_t seq;
 
     if (!s || !s->pose_valid)
@@ -388,6 +433,9 @@ void vkx_view(float *p)
         seq = __atomic_load_n(&s->pose_seq, __ATOMIC_ACQUIRE);
         memcpy(q, s->pose_q, sizeof(q));
         memcpy(pos, s->pose_p, sizeof(pos));
+        memcpy(eq, s->eye_q, sizeof(eq));
+        memcpy(ep, s->eye_p, sizeof(ep));
+        memcpy(tan, s->eye_tan, sizeof(tan));
     } while ((seq & 1) || seq != __atomic_load_n(&s->pose_seq, __ATOMIC_ACQUIRE));
 
     /* OpenXR LOCAL space: -Z forward, +Y up, +X right (x,y,z,w quaternion) */
@@ -398,8 +446,22 @@ void vkx_view(float *p)
                   1.0f - 2.0f * (q[0] * q[0] + q[2] * q[2]));
     if (!yaw0_set) {
         yaw0 = yaw; /* the first pose faces where the player faces */
+        memcpy(pos0, pos, sizeof(pos0));
         yaw0_set = 1;
     }
+    /* Head movement since the first pose, in the first pose's facing frame
+     * (undo yaw0 about +Y), then into the game's body frame (mouse yaw).
+     * shortcut: the camera moves, the player does not; walking into a wall
+     * looks through it.  Move the player via usercmd if that matters. */
+    dx = pos[0] - pos0[0];
+    dy = pos[1] - pos0[1];
+    dz = pos[2] - pos0[2];
+    right = dx * cosf(yaw0) - dz * sinf(yaw0);
+    fwd = -(dx * sinf(yaw0) + dz * cosf(yaw0));
+    body = p[4] * (float)M_PI / 180.0f;
+    p[0] += (fwd * cosf(body) + right * sinf(body)) * UNITS_PER_M;
+    p[1] += (fwd * sinf(body) - right * cosf(body)) * UNITS_PER_M;
+    p[2] += dy * UNITS_PER_M;
     /* GoldSrc: pitch positive = down, yaw positive = left, roll positive =
      * tilt right; the mouse still turns the body (p[4]). */
     p[3] = -rad2deg(pitch);
@@ -424,5 +486,8 @@ void vkx_view(float *p)
 
     memcpy(frame_q, q, sizeof(frame_q));
     memcpy(frame_p, pos, sizeof(frame_p));
+    memcpy(frame_eq, eq, sizeof(frame_eq));
+    memcpy(frame_ep, ep, sizeof(frame_ep));
+    memcpy(frame_tan, tan, sizeof(frame_tan));
     frame_pose_valid = 1;
 }

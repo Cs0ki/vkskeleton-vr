@@ -8,9 +8,11 @@
  * 2. The bridge answers with vkvr_setup plus file descriptors (SCM_RIGHTS):
  *    [0] shared memory (struct vkvr_shm), [1..VKVR_IMAGES] exportable
  *    VkDeviceMemory (OPAQUE_FD, dedicated) for the frame images.
- * 3. Bridge -> game: the current head pose (pose_seq seqlock).
- *    Game -> bridge: the newest finished frame image, the head pose it was
- *    rendered with and its field of view (frame_seq seqlock).  The bridge
+ * 3. Bridge -> game: the current head pose and each eye's pose relative to
+ *    the head plus its field of view (pose_seq seqlock).
+ *    Game -> bridge: the newest finished frame image (both eyes side by
+ *    side, left eye at x = 0), and the head pose, eye poses and fields of
+ *    view it was rendered with (frame_seq seqlock).  The bridge
  *    marks the image it is copying in `in_use`; the game never writes the
  *    published (`latest`) or in-use image.
  */
@@ -36,7 +38,7 @@ static inline socklen_t vkvr_socket_addr(struct sockaddr_un *a)
     return (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + n);
 }
 #define VKVR_MAGIC 0x52564b56u /* "VKVR" */
-#define VKVR_VERSION 1u
+#define VKVR_VERSION 2u
 #define VKVR_IMAGES 3u
 #define VKVR_NONE 0xffffffffu
 
@@ -47,7 +49,7 @@ struct vkvr_hello {
 
 struct vkvr_setup {
     uint32_t magic, version;
-    uint32_t width, height;
+    uint32_t width, height;     /* frame image: two eyes side by side */
     uint32_t format;            /* VkFormat of the frame images */
     uint32_t image_count;       /* VKVR_IMAGES */
     uint32_t mem_size[VKVR_IMAGES];
@@ -62,6 +64,9 @@ struct vkvr_shm {
     uint32_t pose_valid;
     float pose_q[4];            /* head orientation x,y,z,w (OpenXR LOCAL) */
     float pose_p[3];            /* head position, metres */
+    float eye_q[2][4];          /* eye poses relative to the head (VIEW space) */
+    float eye_p[2][3];
+    float eye_tan[2][4];        /* left, right, down, up tangents per eye */
     uint32_t in_use;            /* image the bridge is copying, or VKVR_NONE */
     /* game -> bridge */
     uint32_t frame_seq;         /* odd while being written */
@@ -69,5 +74,7 @@ struct vkvr_shm {
     uint32_t frame_count;
     float frame_q[4];           /* head pose the frame was rendered with */
     float frame_p[3];
-    float fov_tan[4];           /* left, right, down, up tangents */
+    float frame_eye_q[2][4];    /* eye poses / fov it was rendered with */
+    float frame_eye_p[2][3];
+    float frame_eye_tan[2][4];
 };

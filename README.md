@@ -13,8 +13,14 @@ in a separate 64-bit helper process that shares eye images and head poses with
 the game. See [docs/DESIGN.md](docs/DESIGN.md) for the architecture and the
 milestone plan.
 
-> **Status:** milestone 2 (in testing) — the game's view follows the headset
-> (3DoF) and is shown in both eyes (mono). Stereo and 6DoF parallax are M3.
+> **Status:** milestone 3 (in testing) — stereo rendering with the headset's
+> per-eye view, and 6DoF head tracking (lean and crouch move the camera; the
+> player itself does not move). The HUD/menus are still drawn flat into each
+> eye (M4 moves them to a panel).
+
+Tips: set the game's FOV to ~110–120 (`default_fov 115`) so the engine does
+not cull what the eyes see at the edges. `VKVR_RES_SCALE=0.75 ./play_vr.sh`
+renders at 75% of the headset's recommended per-eye size if it is too slow.
 
 ## Build and play
 

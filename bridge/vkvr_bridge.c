@@ -1,14 +1,15 @@
 /*
- * vkvr-bridge — 64-bit OpenXR side of vkskeleton-vr (milestone 2).
+ * vkvr-bridge — 64-bit OpenXR side of vkskeleton-vr (milestone 3).
  *
  * Runs the OpenXR session (WiVRn / any runtime with XR_KHR_vulkan_enable2),
  * publishes the head pose to the game and shows the game's frames in the
  * headset.  The game (32-bit, vkskeleton-vr.so) connects over a Unix socket;
  * see common/vkvr_proto.h.
  *
- * M2 is mono: both eyes show the same game image, placed with the game's
- * field of view at the head pose it was rendered with (the runtime
- * reprojects).  Stereo and 6DoF parallax follow in M3.
+ * Stereo: the game renders both eyes side by side at the runtime's
+ * recommended per-eye size (times VKVR_RES_SCALE, default 1); each eye is
+ * shown at the pose and field of view it was rendered with (the runtime
+ * reprojects to the current head pose).
  *
  *   ./build/vkvr-bridge        start before the game; Ctrl-C to quit
  */
@@ -83,7 +84,8 @@ static int session_running;
 static int listen_fd = -1, client_fd = -1;
 static struct vkvr_shm *shm;
 static int shm_fd = -1;
-static uint32_t game_w, game_h;
+static uint32_t game_w, game_h;   /* frame image: both eyes */
+static uint32_t eye_w, eye_h;
 static VkImage frame_img[VKVR_IMAGES];
 static VkDeviceMemory frame_mem[VKVR_IMAGES];
 static XrSwapchain swapchain = XR_NULL_HANDLE;
@@ -208,6 +210,32 @@ static void create_vulkan(void)
     VK_CHECK(vkCreateFence(vk_device, &fci, NULL, &fence));
 }
 
+/* Per-eye render size: the runtime's recommendation, scaled. */
+static void choose_eye_size(void)
+{
+    XrViewConfigurationView v[2] = {{XR_TYPE_VIEW_CONFIGURATION_VIEW},
+                                    {XR_TYPE_VIEW_CONFIGURATION_VIEW}};
+    uint32_t n = 0;
+    const char *e = getenv("VKVR_RES_SCALE");
+    float scale = e ? strtof(e, NULL) : 1.0f;
+
+    XR_CHECK(xrEnumerateViewConfigurationViews(
+        instance, system_id, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 2, &n, v));
+    if (n != 2)
+        die("expected 2 views, runtime has %u", n);
+    if (!(scale >= 0.25f && scale <= 2.0f))
+        scale = 1.0f;
+    eye_w = (uint32_t)(v[0].recommendedImageRectWidth * scale) & ~1u;
+    eye_h = (uint32_t)(v[0].recommendedImageRectHeight * scale) & ~1u;
+    if (eye_w > v[0].maxImageRectWidth) eye_w = v[0].maxImageRectWidth;
+    if (eye_h > v[0].maxImageRectHeight) eye_h = v[0].maxImageRectHeight;
+    if (2 * eye_w > 8192) eye_w = 4096;
+    if (eye_h > 8192) eye_h = 8192;
+    printf("eye size %ux%u (recommended %ux%u, scale %.2f)\n", eye_w, eye_h,
+           v[0].recommendedImageRectWidth, v[0].recommendedImageRectHeight,
+           (double)scale);
+}
+
 static void create_session(void)
 {
     XrGraphicsBindingVulkan2KHR binding = {XR_TYPE_GRAPHICS_BINDING_VULKAN2_KHR};
@@ -290,7 +318,7 @@ static void disconnect_game(void)
     have_frame = 0;
 }
 
-/* Swapchain at the game's resolution; R8G8B8A8 so vkCmdCopyImage can copy
+/* Swapchain holding both eyes; R8G8B8A8 so vkCmdCopyImage can copy
  * the game's bytes unchanged (the game writes gamma-encoded values). */
 static int create_game_swapchain(void)
 {
@@ -445,8 +473,8 @@ static void poll_game(void)
             disconnect_game();
             return;
         }
-        game_w = hello.width;
-        game_h = hello.height;
+        game_w = 2 * eye_w;
+        game_h = eye_h;
         if (!create_game_swapchain() || !send_setup()) {
             disconnect_game();
             return;
@@ -467,11 +495,35 @@ static void poll_game(void)
 static void write_pose(XrTime time)
 {
     XrSpaceLocation loc = {XR_TYPE_SPACE_LOCATION};
+    XrViewLocateInfo vli = {XR_TYPE_VIEW_LOCATE_INFO};
+    XrViewState vs = {XR_TYPE_VIEW_STATE};
+    XrView v[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
+    uint32_t n = 0;
+    int e;
 
     if (!shm || XR_FAILED(xrLocateSpace(view_space, local_space, time, &loc)) ||
         !(loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT))
         return;
+    /* eye poses relative to the head */
+    vli.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+    vli.displayTime = time;
+    vli.space = view_space;
+    if (XR_FAILED(xrLocateViews(session, &vli, &vs, 2, &n, v)) || n != 2)
+        return;
     __atomic_add_fetch(&shm->pose_seq, 1, __ATOMIC_ACQ_REL);
+    for (e = 0; e < 2; e++) {
+        shm->eye_q[e][0] = v[e].pose.orientation.x;
+        shm->eye_q[e][1] = v[e].pose.orientation.y;
+        shm->eye_q[e][2] = v[e].pose.orientation.z;
+        shm->eye_q[e][3] = v[e].pose.orientation.w;
+        shm->eye_p[e][0] = v[e].pose.position.x;
+        shm->eye_p[e][1] = v[e].pose.position.y;
+        shm->eye_p[e][2] = v[e].pose.position.z;
+        shm->eye_tan[e][0] = tanf(v[e].fov.angleLeft);
+        shm->eye_tan[e][1] = tanf(v[e].fov.angleRight);
+        shm->eye_tan[e][2] = tanf(v[e].fov.angleDown);
+        shm->eye_tan[e][3] = tanf(v[e].fov.angleUp);
+    }
     shm->pose_q[0] = loc.pose.orientation.x;
     shm->pose_q[1] = loc.pose.orientation.y;
     shm->pose_q[2] = loc.pose.orientation.z;
@@ -504,7 +556,7 @@ static void barrier(VkImage img, VkImageLayout from, VkImageLayout to,
 
 /* Copy the game's newest frame into the swapchain.  Returns 1 and fills the
  * pose/fov the frame was rendered with if there is a frame to show. */
-static int copy_latest_frame(XrPosef *pose, XrFovf *fov)
+static int copy_latest_frame(XrPosef pose[2], XrFovf fov[2])
 {
     XrSwapchainImageAcquireInfo ai = {XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
     XrSwapchainImageWaitInfo wi = {XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
@@ -513,7 +565,8 @@ static int copy_latest_frame(XrPosef *pose, XrFovf *fov)
     VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
     VkImageCopy region = {0};
     uint32_t latest, seq, idx;
-    float q[4], p[3], tan[4];
+    float q[4], p[3], eq[2][4], ep[2][3], tan[2][4];
+    int e;
 
     if (!shm || swapchain == XR_NULL_HANDLE)
         return 0;
@@ -528,7 +581,9 @@ static int copy_latest_frame(XrPosef *pose, XrFovf *fov)
         seq = __atomic_load_n(&shm->frame_seq, __ATOMIC_ACQUIRE);
         memcpy(q, shm->frame_q, sizeof(q));
         memcpy(p, shm->frame_p, sizeof(p));
-        memcpy(tan, shm->fov_tan, sizeof(tan));
+        memcpy(eq, shm->frame_eye_q, sizeof(eq));
+        memcpy(ep, shm->frame_eye_p, sizeof(ep));
+        memcpy(tan, shm->frame_eye_tan, sizeof(tan));
     } while ((seq & 1) || seq != __atomic_load_n(&shm->frame_seq, __ATOMIC_ACQUIRE));
 
     XR_CHECK(xrAcquireSwapchainImage(swapchain, &ai, &idx));
@@ -569,17 +624,29 @@ static int copy_latest_frame(XrPosef *pose, XrFovf *fov)
     __atomic_store_n(&shm->in_use, VKVR_NONE, __ATOMIC_RELEASE);
     XR_CHECK(xrReleaseSwapchainImage(swapchain, &ri));
 
-    pose->orientation.x = q[0];
-    pose->orientation.y = q[1];
-    pose->orientation.z = q[2];
-    pose->orientation.w = q[3];
-    pose->position.x = p[0];
-    pose->position.y = p[1];
-    pose->position.z = p[2];
-    fov->angleLeft = atanf(tan[0]);
-    fov->angleRight = atanf(tan[1]);
-    fov->angleDown = atanf(tan[2]);
-    fov->angleUp = atanf(tan[3]);
+    /* eye pose = head pose * eye pose relative to the head */
+    for (e = 0; e < 2; e++) {
+        const float *b = eq[e], *v = ep[e];
+        float t[3], r[3];
+        pose[e].orientation.x = q[3]*b[0] + q[0]*b[3] + q[1]*b[2] - q[2]*b[1];
+        pose[e].orientation.y = q[3]*b[1] - q[0]*b[2] + q[1]*b[3] + q[2]*b[0];
+        pose[e].orientation.z = q[3]*b[2] + q[0]*b[1] - q[1]*b[0] + q[2]*b[3];
+        pose[e].orientation.w = q[3]*b[3] - q[0]*b[0] - q[1]*b[1] - q[2]*b[2];
+        /* rotate v by q: v + 2w(u x v) + 2u x (u x v) */
+        t[0] = 2.0f * (q[1]*v[2] - q[2]*v[1]);
+        t[1] = 2.0f * (q[2]*v[0] - q[0]*v[2]);
+        t[2] = 2.0f * (q[0]*v[1] - q[1]*v[0]);
+        r[0] = v[0] + q[3]*t[0] + (q[1]*t[2] - q[2]*t[1]);
+        r[1] = v[1] + q[3]*t[1] + (q[2]*t[0] - q[0]*t[2]);
+        r[2] = v[2] + q[3]*t[2] + (q[0]*t[1] - q[1]*t[0]);
+        pose[e].position.x = p[0] + r[0];
+        pose[e].position.y = p[1] + r[1];
+        pose[e].position.z = p[2] + r[2];
+        fov[e].angleLeft = atanf(tan[e][0]);
+        fov[e].angleRight = atanf(tan[e][1]);
+        fov[e].angleDown = atanf(tan[e][2]);
+        fov[e].angleUp = atanf(tan[e][3]);
+    }
     have_frame = 1;
     return 1;
 }
@@ -629,8 +696,8 @@ static void frame(void)
         {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
     XrCompositionLayerProjection layer = {XR_TYPE_COMPOSITION_LAYER_PROJECTION};
     const XrCompositionLayerBaseHeader *layers[1];
-    XrPosef pose;
-    XrFovf fov;
+    XrPosef pose[2];
+    XrFovf fov[2];
     int e;
 
     XR_CHECK(xrWaitFrame(session, &fwi, &fs));
@@ -638,14 +705,14 @@ static void frame(void)
     fei.displayTime = fs.predictedDisplayTime;
     fei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
     write_pose(fs.predictedDisplayTime);
-    if (fs.shouldRender && copy_latest_frame(&pose, &fov)) {
-        /* mono: both eyes show the same image from the same pose */
+    if (fs.shouldRender && copy_latest_frame(pose, fov)) {
         for (e = 0; e < 2; e++) {
-            pv[e].pose = pose;
-            pv[e].fov = fov;
+            pv[e].pose = pose[e];
+            pv[e].fov = fov[e];
             pv[e].subImage.swapchain = swapchain;
-            pv[e].subImage.imageRect.extent.width = (int32_t)game_w;
-            pv[e].subImage.imageRect.extent.height = (int32_t)game_h;
+            pv[e].subImage.imageRect.offset.x = (int32_t)(e * eye_w);
+            pv[e].subImage.imageRect.extent.width = (int32_t)eye_w;
+            pv[e].subImage.imageRect.extent.height = (int32_t)eye_h;
         }
         layer.space = local_space;
         layer.viewCount = 2;
@@ -665,6 +732,7 @@ int main(void)
     create_instance();
     create_vulkan();
     create_session();
+    choose_eye_size();
     open_socket();
     fflush(stdout);
 
