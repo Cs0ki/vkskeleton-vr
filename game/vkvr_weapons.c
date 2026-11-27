@@ -64,15 +64,19 @@ static int msg_weaponlist(const char *name, int size, void *buf)
     static int logged, nd;
 
     diag("WeaponList", size, buf, &nd);
+    /* Sven Co-op: name, ammo1 (byte), max1 (long), ammo2 (byte), max2
+     * (long), slot, pos (bytes), id (short), flags = 15 bytes after the name.
+     * HL: all bytes, 8. */
     if ((int)n + 1 + 8 <= size) {
-        const unsigned char *f = b + n + 1; /* ammo1 max1 ammo2 max2 slot pos id flags */
-        int id = f[6];
+        const unsigned char *f = b + n + 1;
+        int sven = (int)n + 1 + 15 <= size;
+        int id = sven ? f[12] | f[13] << 8 : f[6];
         if (id > 0 && id < MAX_WEAPONS && n < sizeof(weap[0].name)) {
             if (strcmp(weap[id].name, (const char *)b))
                 weap[id].icon_state = 0;
             memcpy(weap[id].name, b, n + 1);
-            weap[id].bucket = (signed char)f[4];
-            weap[id].pos = (signed char)f[5];
+            weap[id].bucket = (signed char)f[sven ? 10 : 4];
+            weap[id].pos = (signed char)f[sven ? 11 : 5];
             weap[id].known = 1;
             changed = 1;
         }
@@ -110,8 +114,8 @@ static int msg_curweapon(const char *name, int size, void *buf)
     const unsigned char *b = buf;
     static int n;
     diag("CurWeapon", size, buf, &n);
-    if (size >= 2 && b[0])
-        picked((signed char)b[1]);
+    if (size >= 3 && b[0]) /* state, id (short in Sven), ... */
+        picked(b[1] | b[2] << 8);
     return real_curweapon ? real_curweapon(name, size, buf) : 1;
 }
 
@@ -119,8 +123,8 @@ static int msg_weappickup(const char *name, int size, void *buf)
 {
     static int n;
     diag("WeapPickup", size, buf, &n);
-    if (size >= 1)
-        picked(((const unsigned char *)buf)[0]);
+    if (size >= 2) /* id (short in Sven) */
+        picked(((const unsigned char *)buf)[0] | ((const unsigned char *)buf)[1] << 8);
     return real_weappickup ? real_weappickup(name, size, buf) : 1;
 }
 

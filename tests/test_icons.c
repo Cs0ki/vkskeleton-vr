@@ -11,4 +11,14 @@ int main(void){
     if(i<5) assert(ok && ic.w==170 && ic.h==45 && lit>100 && lit<170*45);
     else assert(!ok);
   }
+  { /* Sven WeaponList bytes from a real game log: weapon_9mmhandgun, slot 1 pos 0 id 2 */
+    static const unsigned char m[] = {'w','e','a','p','o','n','_','9','m','m','h','a','n','d','g','u','n',0,
+      0x0d,0xfa,0,0,0,0xff,0xff,0xff,0xff,0xff,0x01,0x00,0x02,0x00,0x00};
+    static const unsigned char pk[] = {0x02, 0x00};
+    msg_weaponlist("WeaponList", sizeof m, (void *)m);
+    msg_weappickup("WeapPickup", sizeof pk, (void *)pk);
+    assert(weap[2].known && !strcmp(weap[2].name, "weapon_9mmhandgun"));
+    assert(weap[2].bucket == 1 && weap[2].pos == 0 && owned(2));
+    puts("WeaponList ok");
+  }
   return 0;}
