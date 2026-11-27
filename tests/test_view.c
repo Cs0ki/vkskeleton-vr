@@ -116,20 +116,25 @@ int main(void)
         fake_eng[ENG_SET_VIEWANGLES] = (void *)fake_set_angles;
         fake_eng[ENG_PM_TRACELINE] = NULL;
         eng_ang[1] = 30;
-        for (it = 0; it < 6; it++) {
-            float own = it >= 3 ? 40 : 30, p[16];
+        body_ok = 0; /* new session, as after connecting */
+        for (it = 0; it < 8; it++) {
+            /* the game's own yaw: a small wobble at 3 is ignored, a jump at
+             * 5 (teleport) is followed */
+            float own = it >= 5 ? 130 : it >= 3 ? 33 : 30, view = it >= 5 ? 130 : 30, p[16];
             if (it == 3)
-                eng_ang[1] += 10;                      /* mouse turn */
+                eng_ang[1] += 3;
+            if (it == 5)
+                eng_ang[1] += 97;
             memset(cmd, 0, sizeof(cmd));
             vkx_create_move(0.011f, cmd, 1);
             if (it) /* the aim (from the last view) is lent while shots fire */
-                assert(fabsf(eng_ang[1] - ((it > 3 ? 40 : 30) - 90)) < 1e-2f);
+                assert(fabsf(eng_ang[1] - ((it > 5 ? 130 : 30) - 90)) < 1e-2f);
             memset(p, 0, sizeof(p));                  /* client view from the lent angles */
             p[2] = 64, p[3] = eng_ang[0], p[4] = eng_ang[1], p[6] = 1, p[10] = -1, p[14] = 1;
             p[15] = 0.011f;
             vkx_view(p);
             assert(fabsf(eng_ang[1] - own) < 1e-3f);    /* given back */
-            assert(fabsf(p[4] - own) < 1e-2f);          /* the view follows the head, not the hand */
+            assert(fabsf(p[4] - view) < 1e-2f);         /* head and stick turn the view, nothing else */
         }
     }
     puts("view ok");

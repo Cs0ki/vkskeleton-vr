@@ -107,6 +107,12 @@ static int select_id; /* weapon picked on the wheel, for the next usercmd */
 typedef void (*fn_angles)(float *);
 static float own_angles[3];
 static int aim_lent;
+/* The body's facing in VR: the game's yaw only when it jumps (spawn,
+ * teleport); otherwise only the stick turns it, so effects that wobble the
+ * game's angles (concussion, recoil drift) don't turn the world. */
+#define BODY_RESYNC_DEG 30.0f
+static float body_yaw, game_yaw_last;
+static int body_ok;
 static void return_angles(float *p);
 
 /* game units per metre (GoldSrc: about one unit per inch) */
@@ -181,6 +187,7 @@ static void disconnect(const char *why)
     pend_idx = VKVR_NONE;
     frame_pose_valid = 0;
     return_angles(NULL);
+    body_ok = 0;
     yaw0_set = 0;
     vr_angles_valid = 0;
     room_prev_valid = 0;
@@ -769,6 +776,14 @@ void vkx_view(float *p)
         turn_latched = 0;
     }
     turn_yaw = fmodf(turn_yaw, 360.0f);
+    {
+        float jump = fmodf(p[4] - game_yaw_last + 540.0f, 360.0f) - 180.0f;
+        if (!body_ok || fabsf(jump) > BODY_RESYNC_DEG)
+            body_yaw = p[4];
+        body_ok = 1;
+        game_yaw_last = p[4];
+        p[4] = body_yaw;
+    }
     p[4] += turn_yaw;
     body_deg = p[4];
     if (!yaw0_set) {
