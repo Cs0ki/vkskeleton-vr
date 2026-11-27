@@ -49,7 +49,9 @@ Bridge settings (environment of `play_vr.sh`): `VKVR_RES_SCALE` (eye
 resolution, default 1), `VKVR_HUD_DIST` / `VKVR_HUD_WIDTH` (panel, metres,
 default 1.4 / 1.6), `VKVR_VM_OFFSET="x,y,z"` (where the weapon's grip sits in
 the game's view, game units right/up/back, default `4,-6,-10`: change it if
-the gun floats away from your hand).
+the gun floats away from your hand). `VKVR_HIDE_HANDS=0` keeps the hands on
+the weapon models (by default meshes textured as hands, arms or gloves are
+hidden in memory; the files are not changed).
 
 Tips: set the game's FOV to ~110–120 (`default_fov 115`) so the engine does
 not cull what the eyes see at the edges.

@@ -3,6 +3,7 @@
 #include "../game/vkvr_game.c"
 #include "../game/vkvr_weapons.c"
 #include "../game/vkvr_hud.c"
+#include "../game/vkvr_hands.c"
 #include <assert.h>
 static char fake_ent[3000];
 static void *fake_get_viewmodel(void) { return fake_ent; }

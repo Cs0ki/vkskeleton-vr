@@ -24,6 +24,7 @@
 #include "../common/vkvr_proto.h"
 #include "vkvr_weapons.h"
 #include "vkvr_hud.h"
+#include "vkvr_hands.h"
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -524,7 +525,8 @@ static void quat_matrix(const float *q, float m[3][3]) /* row-major */
 
 void *vkx_client_symbol(const char *name, void *real)
 {
-    return weapons_client_symbol(name, real);
+    void *w = weapons_client_symbol(name, real);
+    return w ? w : hands_client_symbol(name, real);
 }
 
 
@@ -578,6 +580,7 @@ static void view_matrix(const float *org, const float *fru, int inv, float *m)
 #define ENT_PREV_ANGLES 2856 /* latched.prevangles */
 #define ENT_ORIGIN 2888
 #define ENT_ANGLES 2900
+#define ENT_MODEL 2964       /* model_t * */
 
 #define ENG_PM_TRACELINE 59
 typedef void *(*fn_traceline)(float *start, float *end, int flags, int hull, int ignore);
@@ -642,6 +645,11 @@ static int place_viewmodel(const float *w)
         return 0;
     o = (float *)(ent + ENT_ORIGIN);
     a = (float *)(ent + ENT_ANGLES);
+    {
+        void *model;
+        memcpy(&model, ent + ENT_MODEL, sizeof(model));
+        hands_update(model);
+    }
     angle_axes(psign * a[0], a[1], a[2], ax);
     for (k = 0; k < 3; k++)
         for (r = 0; r < 3; r++)
