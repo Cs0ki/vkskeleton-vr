@@ -21,12 +21,25 @@ int main(void)
         wheel_item_pos(1, 4, &x1, &y1);
         assert(y0 > 0.1f && fabsf(x0) < 1e-4f && x1 > 0.1f);
     }
-    /* 16 items do not overlap: neighbours further apart than an item */
-    {
-        float x0, y0, x1, y1;
-        wheel_item_pos(0, 16, &x0, &y0);
-        wheel_item_pos(1, 16, &x1, &y1);
-        assert(hypotf(x1 - x0, y1 - y0) > ITEM_W_M);
+    /* no two items overlap, for any count: centres further apart than an
+     * item's width side by side, or its height between rings */
+    for (n = 1; n <= VKVR_WHEEL_MAX; n++) {
+        int j;
+        for (k = 0; k < n; k++)
+            for (j = k + 1; j < n; j++) {
+                float x0, y0, x1, y1;
+                wheel_item_pos(k, n, &x0, &y0);
+                wheel_item_pos(j, n, &x1, &y1);
+                assert(fabsf(x1 - x0) > ITEM_W_M ||
+                       fabsf(y1 - y0) > ITEM_W_M * CELL_H / CELL_W);
+            }
+    }
+    {   /* 32 items: 7 + 14 + 11, the outer ring the furthest out */
+        float x, y;
+        wheel_item_pos(31, 32, &x, &y);
+        assert(hypotf(x, y) > 0.3f);
+        wheel_item_pos(6, 32, &x, &y);
+        assert(hypotf(x, y) < 0.15f);
     }
     puts("wheel ok");
     return 0;

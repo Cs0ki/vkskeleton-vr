@@ -39,7 +39,7 @@ static inline socklen_t vkvr_socket_addr(struct sockaddr_un *a)
     return (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + n);
 }
 #define VKVR_MAGIC 0x52564b56u /* "VKVR" */
-#define VKVR_VERSION 8u
+#define VKVR_VERSION 9u
 #define VKVR_IMAGES 3u
 #define VKVR_NONE 0xffffffffu
 
@@ -54,7 +54,7 @@ static inline socklen_t vkvr_socket_addr(struct sockaddr_un *a)
 #define VKVR_BTN_WHEEL      (1u << 8)   /* weapon wheel (handled by the bridge) */
 
 #define VKVR_SLOTS 7        /* wheel without a weapon list: slot1..7 */
-#define VKVR_WHEEL_MAX 16   /* weapons on the wheel */
+#define VKVR_WHEEL_MAX 32   /* weapons on the wheel (up to 3 rings) */
 #define VKVR_ICON_W 192     /* weapon icon (HUD sprite) size limit */
 #define VKVR_ICON_H 64
 

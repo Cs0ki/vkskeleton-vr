@@ -957,13 +957,21 @@ static XrPosef pose_mul(XrPosef a, XrPosef b)
 }
 
 /* Where item k of n floats, in the wheel's frame (x right, y up, metres):
- * a ring around the hand, first item at the top, clockwise. */
+ * rings around the hand, inner first (7, then 14, then the rest), each
+ * starting at the top, clockwise. Neighbours are > ITEM_W_M apart. */
 static void wheel_item_pos(int k, int n, float *x, float *y)
 {
-    float r = fmaxf(0.12f, n * 0.115f / (2.0f * (float)M_PI));
-    float a = k * 2.0f * (float)M_PI / n;
-    *x = r * sinf(a);
-    *y = r * cosf(a);
+    static const int cap[] = {7, 14};
+    static const float radius[] = {0.14f, 0.27f, 0.40f};
+    int ring = 0, in_ring = n;
+    float a;
+
+    while (ring < 2 && k >= cap[ring])
+        k -= cap[ring], n -= cap[ring], ring++;
+    in_ring = ring < 2 && n > cap[ring] ? cap[ring] : n;
+    a = k * 2.0f * (float)M_PI / in_ring;
+    *x = radius[ring] * sinf(a);
+    *y = radius[ring] * cosf(a);
 }
 
 /* The item nearest to the hand (wheel frame), or -1 if none is close. */

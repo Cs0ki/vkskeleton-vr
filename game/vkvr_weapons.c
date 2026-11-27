@@ -422,8 +422,8 @@ void weapons_update(struct vkvr_shm *s)
         all[i] = id;
         na++;
     }
-    /* shortcut: more than VKVR_WHEEL_MAX weapons -> the last buckets are
-     * left off the wheel; add a second ring if that happens in practice */
+    /* shortcut: more than VKVR_WHEEL_MAX (32) weapons -> the last buckets
+     * are left off the wheel */
     n = na < VKVR_WHEEL_MAX ? na : VKVR_WHEEL_MAX;
     memcpy(ids, all, sizeof(int) * (size_t)n);
     if (n == list_count && !memcmp(ids, list_ids, sizeof(int) * (size_t)n))
