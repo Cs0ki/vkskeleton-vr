@@ -55,12 +55,15 @@ void *const *weapons_engine(void) { return engine; }
 
 /* ---------------------------------------------------------- messages */
 
+static void diag(const char *what, int size, const void *buf, int *count);
+
 static int msg_weaponlist(const char *name, int size, void *buf)
 {
     const unsigned char *b = buf;
     size_t n = size > 0 ? strnlen((const char *)b, (size_t)size) : 0;
-    static int logged;
+    static int logged, nd;
 
+    diag("WeaponList", size, buf, &nd);
     if ((int)n + 1 + 8 <= size) {
         const unsigned char *f = b + n + 1; /* ammo1 max1 ammo2 max2 slot pos id flags */
         int id = f[6];
@@ -85,11 +88,11 @@ static void diag(const char *what, int size, const void *buf, int *count)
 {
     const unsigned char *b = buf;
     int i;
-    if (*count >= 6)
+    if (*count >= 40)
         return;
     (*count)++;
     fprintf(stderr, "vkvr: msg %s (%d):", what, size);
-    for (i = 0; i < size && i < 24; i++)
+    for (i = 0; i < size && i < 48; i++)
         fprintf(stderr, " %02x", b[i]);
     fprintf(stderr, "\n");
 }
@@ -302,18 +305,13 @@ static int load_icon(const char *name, struct vkvr_icon *icon)
 
 /* ----------------------------------------------------- list and picks */
 
-/* The server's weapon bits (ids < 32) are authoritative once seen (they
- * drop weapons on death); higher ids only have pickup / current-weapon
- * messages.  InitHUD is not a reset: it comes after the spawn's pickups.
- * shortcut: a dropped weapon with id >= 32 stays on the wheel until a map
- * change; find Sven's inventory message if that matters. */
+/* Owned = seen in WeapPickup / CurWeapon.  Sven's weapon bits only carry
+ * the suit (bit 31), so they are not used.
+ * shortcut: a dropped weapon stays on the wheel until a map change; find
+ * Sven's inventory message if that matters. */
 static int owned(int id)
 {
-    if (!weap[id].known)
-        return 0;
-    if (id < 32 && weapon_bits)
-        return (weapon_bits >> id) & 1u;
-    return weap[id].picked;
+    return weap[id].known && weap[id].picked;
 }
 
 void weapons_update(struct vkvr_shm *s)
