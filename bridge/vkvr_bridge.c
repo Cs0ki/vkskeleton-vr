@@ -1331,8 +1331,12 @@ static void frame(void)
             label.pose.orientation.w = cosf(yaw * 0.5f);
             label.pose.position = at;
             /* readable far away: grows with distance */
-            label.size.width = fmaxf(0.35f, dist * 0.12f) * (float)label_panel.w / VKVR_PANEL_W;
+            label.size.width = 4.0f * fmaxf(0.35f, dist * 0.12f) * (float)label_panel.w / VKVR_PANEL_W;
             label.size.height = label.size.width * (float)label_panel.h / (float)label_panel.w;
+            /* its left edge at the anchor, so it sits beside the player
+             * instead of over them (quad's +X: (cos yaw, 0, -sin yaw)) */
+            label.pose.position.x += cosf(yaw) * label.size.width * 0.5f;
+            label.pose.position.z -= sinf(yaw) * label.size.width * 0.5f;
             layers[fei.layerCount++] = (const XrCompositionLayerBaseHeader *)&label;
         }
         if (wheel_open && wheel_drawn != -2) {

@@ -787,7 +787,7 @@ static void label_place(struct vkvr_shm *s, const float *p, const float *q, cons
         (ent = ((void *(*)(int))eng[ENG_GET_ENTITY_BY_INDEX])(player))) {
         memcpy(anchor, ent + ENT_ORIGIN, sizeof(anchor));
         for (r = 0; r < 3; r++) /* beside the player, to your right of them */
-            anchor[r] += p[9 + r] * 40.0f;
+            anchor[r] += p[9 + r] * 24.0f; /* just past the body (radius 16) */
         anchor[2] += 16.0f; /* origin is the hull's middle: chest height */
         anchor_ok = 1;
     } else if ((!anchor_ok || anchor_seq != s->label.seq) && aim_hit_ok) {
