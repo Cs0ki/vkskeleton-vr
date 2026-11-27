@@ -14,14 +14,15 @@
  *  - create move (game thread): controller sticks/buttons -> usercmd, aim
  *    with the right controller; right stick turns (snap 45°, or smooth);
  *  - viewmodel: the first-person weapon is drawn at the right controller;
- *  - weapon wheel picks (made in the bridge) -> "slotN" console commands,
- *    with hud_fastswitch on while connected (restored afterwards).
+ *  - weapon wheel: the owned weapons and their HUD icons (vkvr_weapons.c)
+ *    go to the bridge, which draws the wheel; picks come back here.
  *
  * Milestone 5.  Protocol: ../common/vkvr_proto.h
  */
 #define _GNU_SOURCE
 #include "vkx.h"
 #include "../common/vkvr_proto.h"
+#include "vkvr_weapons.h"
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -81,14 +82,7 @@ static float vr_angles[3];        /* aim angles: right hand, else head */
 static int vm_valid;
 static float vm_mat[16];          /* viewmodel: head eye space -> hand */
 
-/* engine (client.so Initialize): cl_enginefunc_t, HL SDK cdll_int.h */
-static void *const *engine;
-#define ENG_GET_CVAR_FLOAT 15
-#define ENG_CLIENT_CMD 20
-typedef float (*fn_get_cvar_float)(const char *);
-typedef int (*fn_client_cmd)(const char *);
-static int fastswitch_set, fastswitch_restore, select_init;
-static float fastswitch_old;
+static int select_init;
 static uint32_t select_seen;
 
 /* game units per metre (GoldSrc: about one unit per inch) */
@@ -165,9 +159,6 @@ static void disconnect(const char *why)
     yaw0_set = 0;
     vr_angles_valid = 0;
     vm_valid = 0;
-    if (fastswitch_set)
-        fastswitch_restore = 1; /* done on the game thread (vkx_view) */
-    fastswitch_set = 0;
     select_init = 0;
     retiring = 1;
     retire_at = frame_no + 4; /* > FRAMES_IN_FLIGHT */
@@ -300,6 +291,7 @@ static void try_connect(VkExtent2D extent)
     eye_h = su.eye_h;
     hud_w = su.hud_w;
     hud_h = su.hud_h;
+    weapons_reset_publish();
     fprintf(stderr, "vkvr: connected to vkvr-bridge, eyes %ux%u, HUD %ux%u\n",
             2 * eye_w, eye_h, hud_w, hud_h);
 }
@@ -512,13 +504,11 @@ static void quat_matrix(const float *q, float m[3][3]) /* row-major */
     m[2][0] = 2 * (x * z - w * y); m[2][1] = 2 * (y * z + w * x); m[2][2] = 1 - 2 * (x * x + y * y);
 }
 
-void vkx_engine_funcs(void *funcs) { engine = funcs; }
-
-static void client_cmd(const char *c)
+void *vkx_client_symbol(const char *name, void *real)
 {
-    if (engine && engine[ENG_CLIENT_CMD])
-        ((fn_client_cmd)engine[ENG_CLIENT_CMD])(c);
+    return weapons_client_symbol(name, real);
 }
+
 
 int vkx_viewmodel(float m[16])
 {
@@ -537,12 +527,6 @@ void vkx_view(float *p)
     float yaw, pitch, roll, sy, cy, sp, cp, sr, cr, body, dx, dy, dz, fwd, right;
     uint32_t seq;
 
-    if (fastswitch_restore && engine) {
-        char c[48];
-        snprintf(c, sizeof(c), "hud_fastswitch %g", (double)fastswitch_old);
-        client_cmd(c);
-        fastswitch_restore = 0;
-    }
     if (!s || !s->pose_valid)
         return;
     do {
@@ -561,24 +545,15 @@ void vkx_view(float *p)
         memcpy(vmo, s->vm_offset, sizeof(vmo));
     } while ((seq & 1) || seq != __atomic_load_n(&s->pose_seq, __ATOMIC_ACQUIRE));
 
-    /* weapon wheel picks and hud_fastswitch (so "slotN" switches at once) */
-    if (engine && !fastswitch_set) {
-        fastswitch_old = engine[ENG_GET_CVAR_FLOAT]
-            ? ((fn_get_cvar_float)engine[ENG_GET_CVAR_FLOAT])("hud_fastswitch") : 0.0f;
-        client_cmd("hud_fastswitch 1");
-        fastswitch_set = 1;
-    }
+    /* weapon wheel */
+    weapons_update(s);
     seq = __atomic_load_n(&s->select_seq, __ATOMIC_ACQUIRE);
     if (!select_init) {
         select_seen = seq;
         select_init = 1;
     } else if (seq != select_seen) {
-        char c[16];
         select_seen = seq;
-        if (s->select_slot >= 1 && s->select_slot <= VKVR_SLOTS) {
-            snprintf(c, sizeof(c), "slot%u", s->select_slot);
-            client_cmd(c);
-        }
+        weapons_select(s->select_list, s->select_index);
     }
 
     /* OpenXR LOCAL space: -Z forward, +Y up, +X right (x,y,z,w quaternion) */

@@ -1,0 +1,364 @@
+/*
+ * Weapons for the VR weapon wheel (32-bit game side).
+ *
+ * Wraps client.so's Initialize to see the engine function table, and through
+ * it the client's user-message hooks: WeaponList (name, bucket, position,
+ * id of every weapon), WeapPickup / CurWeapon (owned weapons) and InitHUD
+ * (reset).  HUD_UpdateClientData gives the owned-weapon bits for ids < 32.
+ * The owned weapons' HUD icons ("weapon" entry of sprites/<name>.txt, from
+ * the .spr sheet it names) are decoded here and published in the shm; the
+ * bridge draws the wheel, and a pick comes back as a wheel index, sent to
+ * the server as the weapon's name (what the game's own weapon menu does).
+ *
+ * Message layouts are the HL SDK ones; Sven Co-op keeps them (sizes are
+ * checked, and anything else is ignored).
+ */
+#define _GNU_SOURCE
+#include "../common/vkvr_proto.h"
+#include "vkvr_weapons.h"
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define MAX_WEAPONS 256
+#define ENG_TABLE 256 /* pointers copied from cl_enginefunc_t (>= its size) */
+#define ENG_HOOK_USER_MSG 18
+#define ENG_SERVER_CMD 19
+#define ENG_CLIENT_CMD 20
+
+typedef int (*fn_msg)(const char *name, int size, void *buf);
+typedef int (*fn_hook_user_msg)(const char *name, fn_msg fn);
+typedef int (*fn_initialize)(void *funcs, int version);
+typedef int (*fn_update_client_data)(void *cdata, float time);
+typedef int (*fn_cmd)(const char *);
+
+static void *const *engine;            /* the engine's own table */
+static void *eng_copy[ENG_TABLE];      /* what client.so gets */
+static fn_initialize real_initialize;
+static fn_update_client_data real_update_client_data;
+static fn_msg real_weaponlist, real_curweapon, real_weappickup, real_inithud;
+
+static struct {
+    char name[64];
+    int bucket, pos, known, picked;
+    int icon_state;                    /* 0 not tried, 1 ok, -1 none */
+    struct vkvr_icon icon;
+} weap[MAX_WEAPONS];
+static uint32_t weapon_bits;
+static int list_ids[VKVR_WHEEL_MAX], list_count = -1;
+static uint32_t list_seq;              /* wheel_seq the list was published as */
+static int changed = 1;
+
+void *const *weapons_engine(void) { return engine; }
+
+/* ---------------------------------------------------------- messages */
+
+static int msg_weaponlist(const char *name, int size, void *buf)
+{
+    const unsigned char *b = buf;
+    size_t n = size > 0 ? strnlen((const char *)b, (size_t)size) : 0;
+    static int logged;
+
+    if ((int)n + 1 + 8 <= size) {
+        const unsigned char *f = b + n + 1; /* ammo1 max1 ammo2 max2 slot pos id flags */
+        int id = f[6];
+        if (id > 0 && id < MAX_WEAPONS && n < sizeof(weap[0].name)) {
+            if (strcmp(weap[id].name, (const char *)b))
+                weap[id].icon_state = 0;
+            memcpy(weap[id].name, b, n + 1);
+            weap[id].bucket = (signed char)f[4];
+            weap[id].pos = (signed char)f[5];
+            weap[id].known = 1;
+            changed = 1;
+        }
+    } else if (!logged) {
+        logged = 1;
+        fprintf(stderr, "vkvr: WeaponList message of %d bytes not understood\n", size);
+    }
+    return real_weaponlist ? real_weaponlist(name, size, buf) : 1;
+}
+
+static void picked(int id)
+{
+    if (id > 0 && id < MAX_WEAPONS && !weap[id].picked) {
+        weap[id].picked = 1;
+        changed = 1;
+    }
+}
+
+static int msg_curweapon(const char *name, int size, void *buf)
+{
+    const unsigned char *b = buf;
+    if (size >= 2 && b[0])
+        picked((signed char)b[1]);
+    return real_curweapon ? real_curweapon(name, size, buf) : 1;
+}
+
+static int msg_weappickup(const char *name, int size, void *buf)
+{
+    if (size >= 1)
+        picked(((const unsigned char *)buf)[0]);
+    return real_weappickup ? real_weappickup(name, size, buf) : 1;
+}
+
+static int msg_inithud(const char *name, int size, void *buf)
+{
+    int i;
+    for (i = 0; i < MAX_WEAPONS; i++)
+        weap[i].picked = 0;
+    changed = 1;
+    return real_inithud ? real_inithud(name, size, buf) : 1;
+}
+
+static int hook_user_msg(const char *name, fn_msg fn)
+{
+    static const struct { const char *name; fn_msg *real, ours; } m[] = {
+        {"WeaponList", &real_weaponlist, msg_weaponlist},
+        {"CurWeapon", &real_curweapon, msg_curweapon},
+        {"WeapPickup", &real_weappickup, msg_weappickup},
+        {"InitHUD", &real_inithud, msg_inithud},
+    };
+    unsigned i;
+    for (i = 0; i < sizeof(m) / sizeof(m[0]); i++)
+        if (name && !strcmp(name, m[i].name)) {
+            *m[i].real = fn;
+            fn = m[i].ours;
+            break;
+        }
+    return ((fn_hook_user_msg)engine[ENG_HOOK_USER_MSG])(name, fn);
+}
+
+static int wrap_initialize(void *funcs, int version)
+{
+    engine = funcs;
+    /* shortcut: copies ENG_TABLE pointers, more than any known table; the
+     * client copies its own (smaller) size out of this */
+    memcpy(eng_copy, funcs, sizeof(eng_copy));
+    eng_copy[ENG_HOOK_USER_MSG] = (void *)hook_user_msg;
+    return real_initialize(eng_copy, version);
+}
+
+static int wrap_update_client_data(void *cdata, float time)
+{
+    int r = real_update_client_data(cdata, time);
+    uint32_t bits;
+    /* client_data_t: origin[3], viewangles[3], iWeaponBits, fov */
+    memcpy(&bits, (char *)cdata + 24, 4);
+    if (bits != weapon_bits) {
+        weapon_bits = bits;
+        changed = 1;
+    }
+    return r;
+}
+
+void *weapons_client_symbol(const char *name, void *real)
+{
+    if (!strcmp(name, "Initialize") && !real_initialize) {
+        real_initialize = (fn_initialize)real;
+        return (void *)wrap_initialize;
+    }
+    if (!strcmp(name, "HUD_UpdateClientData") && !real_update_client_data) {
+        real_update_client_data = (fn_update_client_data)real;
+        return (void *)wrap_update_client_data;
+    }
+    return NULL;
+}
+
+/* ------------------------------------------------------------- icons */
+
+static void *read_game_file(const char *rel, long *len)
+{
+    static const char *dirs[] = {"svencoop_addon", "svencoop_downloads",
+                                 "svencoop", "valve"};
+    char path[512];
+    unsigned i;
+
+    for (i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+        FILE *f;
+        char *d;
+        snprintf(path, sizeof(path), "%s/%s", dirs[i], rel);
+        if (!(f = fopen(path, "rb")))
+            continue;
+        fseek(f, 0, SEEK_END);
+        *len = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        d = *len > 0 && *len < (32 << 20) ? malloc((size_t)*len + 1) : NULL;
+        if (d && fread(d, 1, (size_t)*len, f) == (size_t)*len) {
+            d[*len] = 0;
+            fclose(f);
+            return d;
+        }
+        free(d);
+        fclose(f);
+    }
+    return NULL;
+}
+
+/* Decode rectangle (x,y,w,h) of frame 0 of a GoldSrc .spr into an icon. */
+static int load_sprite_rect(const char *spr, int x, int y, int w, int h,
+                            struct vkvr_icon *icon)
+{
+    char rel[160];
+    long len = 0;
+    unsigned char *d;
+    int fmt, npal, fw, fh, ix, iy, ok = 0;
+    float sc;
+
+    snprintf(rel, sizeof(rel), "sprites/%s.spr", spr);
+    if (!(d = read_game_file(rel, &len)))
+        return 0;
+    if (len >= 42 && !memcmp(d, "IDSP", 4) && d[4] == 2) {
+        memcpy(&fmt, d + 12, 4);
+        npal = d[40] | d[41] << 8;
+        if (npal <= 256 && 42 + npal * 3 + 20 <= len) {
+            const unsigned char *pal = d + 42, *fr = d + 42 + npal * 3;
+            memcpy(&fw, fr + 12, 4);
+            memcpy(&fh, fr + 16, 4);
+            if (fw > 0 && fh > 0 && (long)(fr - d) + 20 + (long)fw * fh <= len &&
+                x >= 0 && y >= 0 && w > 0 && h > 0 && x + w <= fw && y + h <= fh) {
+                const unsigned char *px = fr + 20;
+                sc = 1.0f;
+                if (w * sc > VKVR_ICON_W) sc = (float)VKVR_ICON_W / w;
+                if (h * sc > VKVR_ICON_H) sc = (float)VKVR_ICON_H / h;
+                icon->w = (uint32_t)(w * sc);
+                icon->h = (uint32_t)(h * sc);
+                for (iy = 0; iy < (int)icon->h; iy++)
+                    for (ix = 0; ix < (int)icon->w; ix++) {
+                        int idx = px[(y + (int)(iy / sc)) * fw + x + (int)(ix / sc)];
+                        unsigned char *o = icon->rgba + (iy * icon->w + ix) * 4;
+                        const unsigned char *c = pal + 3 * (idx < npal ? idx : 0);
+                        int a = 255;
+                        if (fmt == 1) {                                 /* additive */
+                            a = 0;
+                            if (c[0] < 40 && c[1] < 40 && c[2] < 40)
+                                a = -1; /* the sheets' near-black background */
+                        }
+                        else if (fmt == 3 && idx == 255) a = -1;        /* alphatest */
+                        else if (fmt == 2) { a = idx; c = pal + 3 * (npal - 1); }
+                        if (a < 0) {
+                            memset(o, 0, 4);
+                            continue;
+                        }
+                        o[0] = fmt == 2 ? c[0] * a / 255 : c[0];
+                        o[1] = fmt == 2 ? c[1] * a / 255 : c[1];
+                        o[2] = fmt == 2 ? c[2] * a / 255 : c[2];
+                        o[3] = (unsigned char)a;
+                    }
+                ok = 1;
+            }
+        }
+    }
+    free(d);
+    return ok;
+}
+
+/* The "weapon" icon from sprites/<name>.txt (640 resolution preferred). */
+static int load_icon(const char *name, struct vkvr_icon *icon)
+{
+    char rel[128], *txt, *tok, *save = NULL;
+    char best_spr[64] = "";
+    int best_res = -1, bx = 0, by = 0, bw = 0, bh = 0, n, i;
+    long len;
+
+    snprintf(rel, sizeof(rel), "sprites/%s.txt", name);
+    if (!(txt = read_game_file(rel, &len)))
+        return 0;
+    tok = strtok_r(txt, " \t\r\n", &save);
+    n = tok ? atoi(tok) : 0;
+    for (i = 0; i < n; i++) {
+        char *f[7];
+        int k;
+        for (k = 0; k < 7 && (f[k] = strtok_r(NULL, " \t\r\n", &save)); k++)
+            ;
+        if (k < 7)
+            break;
+        if (!strcmp(f[0], "weapon")) {
+            int res = atoi(f[1]);
+            int score = res == 640 ? 100000 : res; /* 640 icons fit the wheel */
+            if (score > best_res && strlen(f[2]) < sizeof(best_spr)) {
+                best_res = score;
+                strcpy(best_spr, f[2]);
+                bx = atoi(f[3]); by = atoi(f[4]); bw = atoi(f[5]); bh = atoi(f[6]);
+            }
+        }
+    }
+    free(txt);
+    return best_res >= 0 && load_sprite_rect(best_spr, bx, by, bw, bh, icon);
+}
+
+/* ----------------------------------------------------- list and picks */
+
+static int owned(int id)
+{
+    return weap[id].known && (weap[id].picked ||
+                              (id < 32 && (weapon_bits >> id) & 1u));
+}
+
+void weapons_update(struct vkvr_shm *s)
+{
+    int all[MAX_WEAPONS], ids[VKVR_WHEEL_MAX], na = 0, n, id, i, j;
+
+    if (!changed && list_count >= 0)
+        return;
+    changed = 0;
+    for (id = 1; id < MAX_WEAPONS; id++) { /* insertion sort: bucket, pos */
+        if (!owned(id))
+            continue;
+        for (i = na; i > 0 && (weap[all[i - 1]].bucket > weap[id].bucket ||
+                               (weap[all[i - 1]].bucket == weap[id].bucket &&
+                                weap[all[i - 1]].pos > weap[id].pos)); i--)
+            all[i] = all[i - 1];
+        all[i] = id;
+        na++;
+    }
+    /* shortcut: more than VKVR_WHEEL_MAX weapons -> the last buckets are
+     * left off the wheel; add a second ring if that happens in practice */
+    n = na < VKVR_WHEEL_MAX ? na : VKVR_WHEEL_MAX;
+    memcpy(ids, all, sizeof(int) * (size_t)n);
+    if (n == list_count && !memcmp(ids, list_ids, sizeof(int) * (size_t)n))
+        return;
+    memcpy(list_ids, ids, sizeof(int) * (size_t)n);
+    list_count = n;
+    for (i = 0; i < n; i++)
+        if (!weap[ids[i]].icon_state)
+            weap[ids[i]].icon_state = load_icon(weap[ids[i]].name, &weap[ids[i]].icon) ? 1 : -1;
+    __atomic_add_fetch(&s->wheel_seq, 1, __ATOMIC_ACQ_REL);
+    s->wheel_count = (uint32_t)n;
+    for (i = 0; i < n; i++) {
+        if (weap[ids[i]].icon_state == 1) {
+            s->wheel_icon[i] = weap[ids[i]].icon;
+        } else { /* no icon: the bridge shows the wheel number */
+            s->wheel_icon[i].w = s->wheel_icon[i].h = 0;
+        }
+    }
+    list_seq = __atomic_add_fetch(&s->wheel_seq, 1, __ATOMIC_ACQ_REL);
+    fprintf(stderr, "vkvr: weapon wheel: %d weapon(s):", n);
+    for (j = 0; j < n; j++)
+        fprintf(stderr, " %s%s", weap[ids[j]].name,
+                weap[ids[j]].icon_state == 1 ? "" : "(no icon)");
+    fprintf(stderr, "\n");
+}
+
+void weapons_reset_publish(void)
+{
+    list_count = -1; /* republish to the next bridge */
+    changed = 1;
+}
+
+void weapons_select(uint32_t list, uint32_t index)
+{
+    char c[80];
+
+    if (!engine)
+        return;
+    if (list == 0) { /* numbered wheel: the game's slot command */
+        if (index < VKVR_SLOTS) {
+            snprintf(c, sizeof(c), "slot%u", index + 1);
+            ((fn_cmd)engine[ENG_CLIENT_CMD])(c);
+        }
+    } else if (list == list_seq && (int)index < list_count) {
+        ((fn_cmd)engine[ENG_SERVER_CMD])(weap[list_ids[index]].name);
+    }
+}

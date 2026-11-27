@@ -15,25 +15,27 @@ milestone plan.
 
 > **Status:** milestone 5 (in testing) — stereo, 6DoF head tracking (lean and
 > crouch move the camera; the player itself does not move), tracked
-> controllers: the weapon is in your right hand and you aim with it, health
-> and armour sit on your left wrist, the rest of the HUD/menus on a panel in
-> front of you, and an Alyx-style weapon wheel.
+> controllers: the weapon is in your right hand and you aim with it; look at
+> your left wrist like a watch for the chat, turn it over (inside of the
+> wrist) for health and armour; the rest of the HUD/menus on a panel in
+> front of you; an Alyx-style weapon wheel with your weapons' HUD icons.
 
 | Control | Action |
 |---|---|
 | Left stick | walk (where you look) |
 | Right stick left/right | turn (snap 45°; `VKVR_SMOOTH_TURN=1` for smooth) |
 | Right stick click | recentre (forward = where you look now) |
-| Right grip (hold) | weapon wheel: move the hand to a number, release |
+| Right grip (hold) | weapon wheel: move the hand to a weapon, release |
 | Right trigger / left trigger | attack / secondary attack |
 | A / B | jump / duck |
 | X / Y | use / reload |
 | Left grip | flashlight |
 
-While VR is connected the game's `hud_fastswitch` is set to 1 (so the wheel
-switches weapons at once) and restored when the bridge disconnects; quitting
-the game while connected keeps it at 1. `crosshair 0` hides the screen
-crosshair, which no longer matches the hand.
+The wheel lists the weapons you own (up to 12, by HUD slot) using the
+game's own HUD icons, and switches to the one you pick directly. If the game
+sends no weapon list it falls back to numbered slots 1–7 (the game's
+`slotN`). `crosshair 0` hides the screen crosshair, which no longer matches
+the hand.
 
 Bridge settings (environment of `play_vr.sh`): `VKVR_RES_SCALE` (eye
 resolution, default 1), `VKVR_HUD_DIST` / `VKVR_HUD_WIDTH` (panel, metres,
