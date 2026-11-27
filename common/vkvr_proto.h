@@ -39,7 +39,7 @@ static inline socklen_t vkvr_socket_addr(struct sockaddr_un *a)
     return (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + n);
 }
 #define VKVR_MAGIC 0x52564b56u /* "VKVR" */
-#define VKVR_VERSION 9u
+#define VKVR_VERSION 10u
 #define VKVR_IMAGES 3u
 #define VKVR_NONE 0xffffffffu
 
@@ -64,6 +64,22 @@ static inline socklen_t vkvr_socket_addr(struct sockaddr_un *a)
 struct vkvr_panel {
     uint32_t seq, w, h;
     uint8_t rgba[VKVR_PANEL_W * VKVR_PANEL_H * 4];
+};
+
+/* A floating quad the bridge showed: image `src` (VKVR_SRC_*), its pixel
+ * rect, pose in LOCAL space (x,y,z,w quaternion; metres), size (metres). */
+#define VKVR_SRC_ATLAS 1
+#define VKVR_SRC_CHAT 2
+#define VKVR_SRC_VITALS 3
+#define VKVR_SRC_LABEL 4
+#define VKVR_MIRROR_MAX 40
+#define VKVR_ATLAS_MAX_W 896
+#define VKVR_ATLAS_MAX_H 1536
+struct vkvr_mirror_quad {
+    uint32_t src;
+    int32_t x, y, w, h;
+    float q[4], p[3];
+    float size_w, size_h;
 };
 
 /* A wheel entry's icon: RGB premultiplied, A = coverage (0 = additive). */
@@ -132,4 +148,10 @@ struct vkvr_shm {
     struct vkvr_panel label;
     float label_pos[3];
     uint32_t label_on;
+    /* for the game's vrview window: the weapon wheel image the bridge drew,
+     * and the floating quads it showed this frame (mirror_seq seqlock) */
+    uint32_t atlas_seq, atlas_w, atlas_h;
+    uint8_t atlas[VKVR_ATLAS_MAX_W * VKVR_ATLAS_MAX_H * 4];
+    uint32_t mirror_seq, mirror_count;
+    struct vkvr_mirror_quad mirror[VKVR_MIRROR_MAX];
 };

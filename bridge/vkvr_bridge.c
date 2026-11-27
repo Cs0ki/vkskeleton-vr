@@ -123,6 +123,38 @@ static wrist_t chat_panel, vitals_panel, label_panel;
 /* the image holds the cells twice: plain on top, highlighted below, so
  * hovering only moves a quad's rect and never redraws or uploads */
 #define ATLAS_IMG_H (2 * ATLAS_H)
+_Static_assert(ATLAS_W <= VKVR_ATLAS_MAX_W && ATLAS_IMG_H <= VKVR_ATLAS_MAX_H,
+               "wheel atlas larger than the shared copy");
+
+/* the floating quads of this frame, for the game's vrview window */
+static struct vkvr_mirror_quad mirror[VKVR_MIRROR_MAX];
+static uint32_t mirror_n;
+
+static void mirror_add(uint32_t src, const XrCompositionLayerQuad *q)
+{
+    struct vkvr_mirror_quad *m;
+    if (mirror_n >= VKVR_MIRROR_MAX)
+        return;
+    m = &mirror[mirror_n++];
+    m->src = src;
+    m->x = q->subImage.imageRect.offset.x;
+    m->y = q->subImage.imageRect.offset.y;
+    m->w = q->subImage.imageRect.extent.width;
+    m->h = q->subImage.imageRect.extent.height;
+    m->q[0] = q->pose.orientation.x, m->q[1] = q->pose.orientation.y;
+    m->q[2] = q->pose.orientation.z, m->q[3] = q->pose.orientation.w;
+    m->p[0] = q->pose.position.x, m->p[1] = q->pose.position.y, m->p[2] = q->pose.position.z;
+    m->size_w = q->size.width;
+    m->size_h = q->size.height;
+}
+
+static void mirror_publish(void)
+{
+    __atomic_add_fetch(&shm->mirror_seq, 1, __ATOMIC_ACQ_REL);
+    shm->mirror_count = mirror_n;
+    memcpy(shm->mirror, mirror, sizeof(mirror[0]) * mirror_n);
+    __atomic_add_fetch(&shm->mirror_seq, 1, __ATOMIC_ACQ_REL);
+}
 #define ITEM_W_M 0.11f
 static uint32_t max_layers = 16;
 static XrSwapchain wheel_swapchain = XR_NULL_HANDLE;
@@ -1157,6 +1189,11 @@ static void wheel_update(void)
             wheel_draw();
             image_upload(wheel_swapchain, wheel_images, ATLAS_W, ATLAS_IMG_H);
             wheel_drawn = 0;
+            __atomic_add_fetch(&shm->atlas_seq, 1, __ATOMIC_ACQ_REL); /* for vrview */
+            shm->atlas_w = ATLAS_W;
+            shm->atlas_h = ATLAS_IMG_H;
+            memcpy(shm->atlas, wheel_px, (size_t)ATLAS_W * ATLAS_IMG_H * 4);
+            __atomic_add_fetch(&shm->atlas_seq, 1, __ATOMIC_ACQ_REL);
         }
         return;
     }
@@ -1278,6 +1315,7 @@ static void frame(void)
         layer.views = pv;
         layers[0] = (const XrCompositionLayerBaseHeader *)&layer;
         fei.layerCount = 1;
+        mirror_n = 0;
         if (hud_shown) {
             /* head-locked panel; premultiplied alpha over the world */
             quad.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
@@ -1321,6 +1359,7 @@ static void frame(void)
                     wrist.size.width = c == &chat_panel ? 0.20f : 0.14f;
                     wrist.size.height = wrist.size.width * (float)c->h / (float)c->w;
                     layers[fei.layerCount++] = (const XrCompositionLayerBaseHeader *)&wrist;
+                    mirror_add(c == &chat_panel ? VKVR_SRC_CHAT : VKVR_SRC_VITALS, &wrist);
                 }
             }
         }
@@ -1346,6 +1385,7 @@ static void frame(void)
             label.pose.position.x += cosf(yaw) * label.size.width * 0.5f;
             label.pose.position.z -= sinf(yaw) * label.size.width * 0.5f;
             layers[fei.layerCount++] = (const XrCompositionLayerBaseHeader *)&label;
+            mirror_add(VKVR_SRC_LABEL, &label);
         }
         if (wheel_open && wheel_drawn != -2) {
             /* each weapon floats on its own: a gentle bob, the one under the
@@ -1376,9 +1416,12 @@ static void frame(void)
                 q->size.width = ITEM_W_M * big;
                 q->size.height = ITEM_W_M * big * CELL_H / CELL_W;
                 layers[fei.layerCount++] = (const XrCompositionLayerBaseHeader *)q;
+                mirror_add(VKVR_SRC_ATLAS, q);
             }
         }
         fei.layers = layers;
+        if (shm)
+            mirror_publish();
     }
     XR_CHECK(xrEndFrame(session, &fei));
 }

@@ -58,7 +58,8 @@ turns the VR view: only your head and the right stick do.
 Point the laser at a player or monster and the server's info text on it
 (Friend/Enemy/Player, health, armour...) floats beside it, in its colours.
 Console: `vrview` toggles the desktop window between the normal 2D view and
-what the headset sees (left eye); `vrview 1` / `vrview 0` set it.
+what the headset sees (left eye) with the weapon wheel, wrist panels and aim
+info label (a preview: no transparency); `vrview 1` / `vrview 0` set it.
 
 Tips: set the game's FOV to ~110–120 (`default_fov 115`) so the engine does
 not cull what the eyes see at the edges.

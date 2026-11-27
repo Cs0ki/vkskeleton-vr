@@ -25,6 +25,7 @@
 #include "vkvr_weapons.h"
 #include "vkvr_hud.h"
 #include "vkvr_hands.h"
+#include "vkvr_mirror.h"
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -147,6 +148,7 @@ void vkx_on_device(VkInstance instance, VkPhysicalDevice physdev,
     LOAD(CmdBlitImage);
     LOAD(GetFenceStatus);
 #undef LOAD
+    mirror_init(instance, physdev, device, gdpa, gipa);
     if (gipa)
         p_GetPhysicalDeviceProperties2 = (PFN_vkGetPhysicalDeviceProperties2)gipa(
             instance, "vkGetPhysicalDeviceProperties2");
@@ -396,9 +398,10 @@ static void vrview_register(void)
 
 /* The left eye over the window image (PRESENT_SRC after the frame's
  * render pass), cropped from its middle to the window's shape. */
-static void vrview_blit(VkCommandBuffer cb, VkImage swap_image, VkExtent2D extent,
-                        VkImage eye_image, VkExtent2D eye_target)
+static void vrview_blit(VkCommandBuffer cb, VkFence fence, VkImage swap_image,
+                        VkExtent2D extent, VkImage eye_image, VkExtent2D eye_target)
 {
+    struct mirror_eye me;
     VkImageBlit b = {0};
     float ew = eye_target.width / 2.0f, eh = (float)eye_target.height;
     float a = (float)extent.width / (float)extent.height, cw = ew, ch = eh;
@@ -429,6 +432,14 @@ static void vrview_blit(VkCommandBuffer cb, VkImage swap_image, VkExtent2D exten
     b.srcOffsets[1].z = b.dstOffsets[1].z = 1;
     p_CmdBlitImage(cb, eye_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, swap_image,
                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, VK_FILTER_LINEAR);
+    /* the wheel, wrist panels and label the headset shows, from this eye */
+    memcpy(me.q, frame_eq[0], sizeof(me.q));
+    memcpy(me.p, frame_ep[0], sizeof(me.p));
+    memcpy(me.tan, frame_tan[0], sizeof(me.tan));
+    me.ew = ew, me.eh = eh;
+    me.cx0 = (ew - cw) / 2, me.cy0 = (eh - ch) / 2, me.cw = cw, me.ch = ch;
+    me.win_w = (float)extent.width, me.win_h = (float)extent.height;
+    mirror_draw(cb, fence, shm, swap_image, &me);
     barrier(cb, swap_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
             VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_QUEUE_FAMILY_IGNORED,
             VK_QUEUE_FAMILY_IGNORED, VK_ACCESS_TRANSFER_WRITE_BIT, 0,
@@ -447,7 +458,7 @@ void vkx_frame_end(VkCommandBuffer cb, VkImage swap_image, VkFormat format,
     (void)proj_tan;
     frame_no++;
     if (vrview_on && eye_image && swap_image)
-        vrview_blit(cb, swap_image, extent, eye_image, eye_target);
+        vrview_blit(cb, fence, swap_image, extent, eye_image, eye_target);
     if (retiring && frame_no >= retire_at) {
         free_images();
         retiring = 0;

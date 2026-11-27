@@ -4,6 +4,7 @@
 #include "../game/vkvr_weapons.c"
 #include "../game/vkvr_hud.c"
 #include "../game/vkvr_hands.c"
+#include "../game/vkvr_mirror.c"
 #include <assert.h>
 static char fake_ent[3000];
 static void *fake_get_viewmodel(void) { return fake_ent; }
@@ -267,6 +268,22 @@ int main(void)
         assert(fabsf(sh.label_pos[0] - (x0 + 100 / UNITS_PER_M)) < 1e-3f);
         status_line[0][0] = 0;
         label_place(&sh, p, q, pos);
+    }
+    { /* vrview panel projection: a 0.2 x 0.1 m quad 1 m ahead of the eye
+       * (90 deg fov, 1000 px image, shown whole in a 1000 px window) */
+        struct mirror_eye me = {{0, 0, 0, 1}, {0, 0, 0}, {-1, 1, -1, 1},
+                                1000, 1000, 0, 0, 1000, 1000, 1000, 1000};
+        struct vkvr_mirror_quad mq = {VKVR_SRC_LABEL, 0, 0, 200, 100,
+                                      {0, 0, 0, 1}, {0, 0, -1}, 0.2f, 0.1f};
+        int32_t d[4], sr[4];
+        assert(mirror_project(&mq, &me, d, sr));
+        assert(d[0] == 450 && d[1] == 475 && d[2] == 550 && d[3] == 525);
+        assert(sr[0] == 0 && sr[2] == 200 && sr[3] == 100);
+        mq.p[2] = 1; /* behind the eye */
+        assert(!mirror_project(&mq, &me, d, sr));
+        mq.p[2] = -1, mq.p[0] = 1; /* its centre on the right edge: left half shows */
+        assert(mirror_project(&mq, &me, d, sr));
+        assert(d[2] == 1000 && sr[2] == 100 && sr[0] == 0);
     }
     puts("view ok");
     return 0;
