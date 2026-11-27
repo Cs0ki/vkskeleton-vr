@@ -154,8 +154,12 @@ static int msg_saytext(const char *name, int size, void *buf)
 static int msg_statustext(const char *name, int size, void *buf)
 {
     const unsigned char *b = buf;
-    if (size >= 2)
+    static int logged;
+    if (size >= 2) {
+        if (logged++ < 4) /* what the server sends, for the label */
+            fprintf(stderr, "vkvr: StatusText line %d: \"%.*s\"\n", b[0], size - 1, (const char *)b + 1);
         hud_status_text(b[0], (const char *)b + 1, size - 1);
+    }
     return real_statustext ? real_statustext(name, size, buf) : 1;
 }
 
