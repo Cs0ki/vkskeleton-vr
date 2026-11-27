@@ -278,6 +278,12 @@ void hud_info_text(const char *text, int r, int g, int b)
     label_dirty = 1;
 }
 
+void hud_info_keep(void)
+{
+    if (info_on)
+        info_until = hud_now() + INFO_HOLD_S;
+}
+
 int hud_label_on(void)
 {
     int l;

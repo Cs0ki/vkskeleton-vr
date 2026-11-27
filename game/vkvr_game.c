@@ -599,6 +599,7 @@ static void view_matrix(const float *org, const float *fru, int inv, float *m)
 #define ENT_MODEL 2964       /* model_t * */
 
 static int aim_target;   /* player on the laser */
+static int aim_ent;      /* physent the laser hits, 0 = world */
 static float aim_hit[3]; /* where the laser hit, world */
 static int aim_hit_ok;
 
@@ -628,6 +629,7 @@ static void converge_aim(const float *org0, const float *from, const float *dir)
     memcpy(hit, (char *)tr + 20, sizeof(hit)); /* pmtrace_t.endpos */
     memcpy(aim_hit, hit, sizeof(hit));
     aim_hit_ok = 1;
+    memcpy(&aim_ent, (char *)tr + 48, 4); /* pmtrace_t.ent: 0 = the world */
     for (k = 0; k < 3; k++)
         d[k] = hit[k] - org0[k];
     l = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
@@ -965,6 +967,7 @@ void vkx_view(float *p)
     vm_valid = 0;
     laser_valid = 0;
     aim_target = 0;
+    aim_ent = 0;
     if (hv[1]) {
         float hy, hpi, hr, rq[4], d[3], rp[3], m[3][3], k[3];
         int r, c;
@@ -1033,6 +1036,15 @@ void vkx_view(float *p)
                 aim_target = laser_player(wf, wd, maxd);
             }
         }
+    }
+    {   /* still on what the text was about: keep it (the engine passes
+         * the server's refreshes on only when the text changes) */
+        static uint32_t info_seq;
+        static int info_ent;
+        if (s->label.seq != info_seq)
+            info_seq = s->label.seq, info_ent = aim_ent;
+        else if (aim_ent && aim_ent == info_ent)
+            hud_info_keep();
     }
     label_place(s, p, q, pos);
 }

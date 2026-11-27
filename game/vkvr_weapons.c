@@ -178,12 +178,12 @@ static int msg_statusvalue(const char *name, int size, void *buf)
 #define ENG_TEXT_MESSAGE_GET 25
 static int msg_hudtext(const char *name, int size, void *buf)
 {
-    const char *n = buf;
+    char n[64];
     const unsigned char *m;
-    static int logged_raw;
-    if (logged_raw++ < 5)
-        fprintf(stderr, "vkvr: HudText message (%d): %.40s\n", size, size > 0 ? (const char *)buf : "");
-    if (size >= 1 && engine && memchr(buf, 0, (size_t)size) &&
+    /* the name is not always NUL-terminated in the message (READ_STRING
+     * stops at the end) */
+    snprintf(n, sizeof(n), "%.*s", size > 0 ? size : 0, (const char *)buf);
+    if (n[0] && engine &&
         (m = ((void *(*)(const char *))engine[ENG_TEXT_MESSAGE_GET])(n[0] == '#' ? n + 1 : n))) {
         float x, hold;
         const char *text;
