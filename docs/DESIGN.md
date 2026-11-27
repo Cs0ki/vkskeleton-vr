@@ -2,8 +2,9 @@
 
 Goal: play Sven Co-op in a VR headset with 6DoF head tracking, built on the
 `vkskeleton` Vulkan renderer. Target setup: Meta Quest over Wi-Fi with
-**ALVR → SteamVR**, which exposes a standard **OpenXR** runtime on Linux. The
-mod only talks OpenXR, so other runtimes (WiVRn, Monado) should work as well.
+**WiVRn**, an OpenXR runtime for Linux (SteamVR did not start on the
+development machine). The mod only talks OpenXR, so other runtimes
+(SteamVR + ALVR, Monado) should work as well.
 
 ## The hard constraint: 32-bit game, 64-bit VR runtime
 
@@ -78,7 +79,7 @@ This project is kept separate from the renderer
 
 | # | Deliverable | Testable how |
 |---|---|---|
-| M1 | `vkvr-bridge` (64-bit): OpenXR session on SteamVR, test pattern in both eyes, logs head pose | Pattern visible in the Quest, pose log moves with the head |
+| M1 ✅ | `vkvr-bridge` (64-bit): OpenXR session, test pattern in both eyes, logs head pose | Done: Quest 3 on WiVRn 26.9, session reaches FOCUSED, 6DoF pose logged, clean exit |
 | M2 | Shared eye images + pose IPC; game renders its normal (mono) view into both eyes with 3DoF head look | Sven Co-op on a flat screen floating in the headset that turns with the head |
 | M3 | Stereo replay with per-eye matrices + 6DoF head position | Real depth and leaning around corners |
 | M4 | HUD quad layer, controller locomotion, turning, buttons | Playable with Quest controllers |
@@ -86,16 +87,14 @@ This project is kept separate from the renderer
 
 ## Prerequisites on this machine (installed by the user)
 
-- **SteamVR** (Steam, Linux) and **ALVR** (PC streamer + Quest client), working
-  together first (SteamVR Home visible in the Quest).
+- **WiVRn** (Flatpak `io.github.wivrn.wivrn`) with the matching WiVRn app on
+  the Quest; it registers itself as the active OpenXR runtime.
 - OpenXR development files for the 64-bit bridge: `libopenxr-dev` and
   `libopenxr-loader1` (Debian packages).
-- SteamVR set as the active OpenXR runtime (SteamVR settings → Developer →
-  "Set SteamVR as OpenXR runtime").
 
 ## Risks
 
-- ALVR adds encode/stream latency; the game's own frame rate must stay high
+- Wireless streaming (WiVRn/ALVR) adds encode/stream latency; the game's own frame rate must stay high
   (≥ 72–90 fps) for comfort, since stereo replay doubles GPU draw work.
 - Engine culling and server-side entity visibility follow the player, not the
   head (same limitation as the freecam for large head movements).
