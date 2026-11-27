@@ -99,6 +99,15 @@ static float vm_mat[16];          /* viewmodel: head eye space -> hand */
 static int select_init;
 static uint32_t select_seen;
 static int select_id; /* weapon picked on the wheel, for the next usercmd */
+/* The game fires its predicted shots (holes, tracers) along its own view
+ * angles. From each usercmd until the next view they hold the aim; the
+ * player's own angles are put back before the view is built. */
+#define ENG_GET_VIEWANGLES 34
+#define ENG_SET_VIEWANGLES 35
+typedef void (*fn_angles)(float *);
+static float own_angles[3];
+static int aim_lent;
+static void return_angles(float *p);
 
 /* game units per metre (GoldSrc: about one unit per inch) */
 #define UNITS_PER_M 39.37f
@@ -171,6 +180,7 @@ static void disconnect(const char *why)
     shm = NULL;
     pend_idx = VKVR_NONE;
     frame_pose_valid = 0;
+    return_angles(NULL);
     yaw0_set = 0;
     vr_angles_valid = 0;
     room_prev_valid = 0;
@@ -685,9 +695,23 @@ int vkx_viewmodel(float m[16])
     return 1;
 }
 
+/* Give the game back the player's own view angles (see aim_lent). */
+static void return_angles(float *p)
+{
+    void *const *eng = weapons_engine();
+    if (!aim_lent || !eng)
+        return;
+    ((fn_angles)eng[ENG_SET_VIEWANGLES])(own_angles);
+    aim_lent = 0;
+    if (p)
+        p[4] = own_angles[1]; /* the client built this view from the aim */
+}
+
 void vkx_view(float *p)
 {
     struct vkvr_shm *s = shm;
+
+    return_angles(p);
     float q[4], pos[3], eq[2][4], ep[2][3], tan[2][4], mv[2], tn[2];
     float hq[2][4], hp[2][3], vmo[3], body_deg, org0[3], fru0[9];
     uint32_t buttons, hv[2];
@@ -953,6 +977,14 @@ void vkx_create_move(float frametime, void *cmd, int active)
     if ((ctl_buttons & VKVR_BTN_FLASHLIGHT) &&
         !(ctl_prev_buttons & VKVR_BTN_FLASHLIGHT) && !c[UC_IMPULSE])
         c[UC_IMPULSE] = 100; /* flashlight toggle */
+    {
+        void *const *eng = weapons_engine();
+        if (!aim_lent && eng && eng[ENG_GET_VIEWANGLES] && eng[ENG_SET_VIEWANGLES]) {
+            ((fn_angles)eng[ENG_GET_VIEWANGLES])(own_angles);
+            ((fn_angles)eng[ENG_SET_VIEWANGLES])(vr_angles);
+            aim_lent = 1;
+        }
+    }
     if (select_id && select_id < 256) /* switch now, as the game's own menu does */
         c[UC_WEAPONSELECT] = (unsigned char)select_id;
     select_id = 0;
