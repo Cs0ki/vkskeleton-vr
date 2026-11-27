@@ -12,6 +12,19 @@ static float eng_ang[3];
 static void fake_get_angles(float *a) { memcpy(a, eng_ang, sizeof(eng_ang)); }
 static void fake_set_angles(float *a) { memcpy(eng_ang, a, sizeof(eng_ang)); }
 static void fake_player_info(int i, void *info) { *(const char **)info = i == 3 ? "Bob" : NULL; }
+static char fake_pl[4][3000]; /* entities 1..3: 1 = me */
+static void *fake_ent_by_index(int i) { return i >= 1 && i <= 3 ? fake_pl[i] : NULL; }
+static void *fake_local(void) { return fake_pl[1]; }
+static int fake_maxc(void) { return 3; }
+static void fake_player(int i, float x, float y, float z, int msg)
+{
+    float o[3] = {x, y, z};
+    void *model = (void *)1;
+    memcpy(fake_pl[i], &i, 4);
+    memcpy(fake_pl[i] + ENT_ORIGIN, o, 12);
+    memcpy(fake_pl[i] + ENT_MODEL, &model, sizeof(model));
+    memcpy(fake_pl[i] + ENT_MESSAGENUM, &msg, 4);
+}
 static float fake_tr[16]; /* pmtrace_t: wall at x = 200 */
 static void *fake_trace(float *st, float *end, int fl, int hull, int ign)
 {
@@ -181,6 +194,33 @@ int main(void)
         status_line[0][0] = 0;
         label_place(&sh, p, q, pos);
         assert(!sh.label_on);
+    }
+    { /* players on the laser: nearest body first, not past the wall, not
+       * ones missing from this update */
+        float from[3] = {0, 0, 0}, dir[3] = {1, 0, 0};
+        unsigned char si[24] = {2};
+        float sc = 7, hp = 55.4f, ar = -128;
+        fake_eng[ENG_GET_ENTITY_BY_INDEX] = (void *)fake_ent_by_index;
+        fake_eng[ENG_GET_LOCAL_PLAYER] = (void *)fake_local;
+        fake_eng[ENG_GET_MAX_CLIENTS] = (void *)fake_maxc;
+        fake_player(1, 0, 0, 0, 5);
+        fake_player(2, 300, 10, -30, 5);  /* in line, chest a bit low */
+        fake_player(3, 200, 60, 0, 5);    /* off to the side */
+        assert(laser_player(from, dir, 1000) == 2);
+        assert(laser_player(from, dir, 250) == 0);  /* wall in front */
+        fake_player(3, 100, 0, 0, 5);
+        assert(laser_player(from, dir, 1000) == 3); /* nearer */
+        fake_player(3, 100, 0, 0, 4);
+        assert(laser_player(from, dir, 1000) == 2); /* stale */
+        /* ScoreInfo for player 2 -> green lines */
+        memcpy(si + 1, &sc, 4);
+        memcpy(si + 9, &hp, 4);
+        memcpy(si + 13, &ar, 4);
+        msg_scoreinfo("ScoreInfo", 20, si);
+        hud_set_target(2);
+        target_lines();
+        assert(!strcmp(status_line[1], "Health: 55") && !strcmp(status_line[2], "Score: 7"));
+        hud_set_target(0);
     }
     puts("view ok");
     return 0;

@@ -598,6 +598,7 @@ static void view_matrix(const float *org, const float *fru, int inv, float *m)
 #define ENT_ANGLES 2900
 #define ENT_MODEL 2964       /* model_t * */
 
+static int aim_target;   /* player on the laser */
 static float aim_hit[3]; /* where the laser hit, world */
 static int aim_hit_ok;
 
@@ -719,6 +720,50 @@ static void return_angles(float *p)
 }
 
 #define ENG_GET_ENTITY_BY_INDEX 53
+#define ENG_GET_MAX_CLIENTS 36
+#define ENG_GET_LOCAL_PLAYER 51
+#define ENT_MESSAGENUM 700   /* curstate.messagenum: updated this packet */
+
+/* The player whose body the laser passes through first, before `maxd`
+ * (the wall it hits), or 0. Bodies: a 20-unit radius around the origin,
+ * 40 up and down (the player hull is 32 x 72). */
+static int laser_player(const float *from, const float *dir, float maxd)
+{
+    void *const *eng = weapons_engine();
+    char *me, *e;
+    int i, n, best = 0, my, mymsg;
+    float bt = maxd + 16.0f;
+
+    if (!eng || !eng[ENG_GET_ENTITY_BY_INDEX] || !eng[ENG_GET_MAX_CLIENTS] ||
+        !eng[ENG_GET_LOCAL_PLAYER] || !(me = ((void *(*)(void))eng[ENG_GET_LOCAL_PLAYER])()))
+        return 0;
+    memcpy(&my, me, 4);
+    memcpy(&mymsg, me + ENT_MESSAGENUM, 4);
+    n = ((int (*)(void))eng[ENG_GET_MAX_CLIENTS])();
+    for (i = 1; i <= n && i <= 64; i++) {
+        float o[3], v[3], t, c[3];
+        void *model;
+        int msg, k;
+        if (i == my || !(e = ((void *(*)(int))eng[ENG_GET_ENTITY_BY_INDEX])(i)))
+            continue;
+        memcpy(&model, e + ENT_MODEL, sizeof(model));
+        memcpy(&msg, e + ENT_MESSAGENUM, 4);
+        if (!model || msg != mymsg) /* not in this update: gone or out of view */
+            continue;
+        memcpy(o, e + ENT_ORIGIN, sizeof(o));
+        for (k = 0; k < 3; k++)
+            v[k] = o[k] - from[k];
+        t = v[0] * dir[0] + v[1] * dir[1] + v[2] * dir[2];
+        if (t < 0 || t >= bt)
+            continue;
+        for (k = 0; k < 3; k++)
+            c[k] = from[k] + dir[k] * t - o[k]; /* ray's nearest point, from the body */
+        if (c[0] * c[0] + c[1] * c[1] < 20.0f * 20.0f && fabsf(c[2]) < 40.0f)
+            bt = t, best = i;
+    }
+    return best;
+}
+
 /* Where the name/health label floats: above the player the status text
  * names, else above the point the laser hit when the text appeared (held
  * until it changes). Sent in LOCAL space: world -> head eye space (the view
@@ -741,7 +786,9 @@ static void label_place(struct vkvr_shm *s, const float *p, const float *q, cons
     if (player > 0 && eng && eng[ENG_GET_ENTITY_BY_INDEX] &&
         (ent = ((void *(*)(int))eng[ENG_GET_ENTITY_BY_INDEX])(player))) {
         memcpy(anchor, ent + ENT_ORIGIN, sizeof(anchor));
-        anchor[2] += 48.0f; /* origin is the hull's middle: above the head */
+        for (r = 0; r < 3; r++) /* beside the player, to your right of them */
+            anchor[r] += p[9 + r] * 40.0f;
+        anchor[2] += 16.0f; /* origin is the hull's middle: chest height */
         anchor_ok = 1;
     } else if ((!anchor_ok || anchor_seq != s->label.seq) && aim_hit_ok) {
         memcpy(anchor, aim_hit, sizeof(anchor));
@@ -917,6 +964,7 @@ void vkx_view(float *p)
     /* right hand: aim direction and viewmodel placement */
     vm_valid = 0;
     laser_valid = 0;
+    aim_target = 0;
     if (hv[1]) {
         float hy, hpi, hr, rq[4], d[3], rp[3], m[3][3], k[3];
         int r, c;
@@ -975,8 +1023,18 @@ void vkx_view(float *p)
                 wd[r] = vi[r] * laser_dir[0] + vi[4 + r] * laser_dir[1] + vi[8 + r] * laser_dir[2];
             }
             converge_aim(org0, wf, wd);
+            {
+                float maxd = 8192.0f, d2 = 0;
+                if (aim_hit_ok) {
+                    for (r = 0; r < 3; r++)
+                        d2 += (aim_hit[r] - wf[r]) * (aim_hit[r] - wf[r]);
+                    maxd = sqrtf(d2);
+                }
+                aim_target = laser_player(wf, wd, maxd);
+            }
         }
     }
+    hud_set_target(aim_target);
     label_place(s, p, q, pos);
 }
 

@@ -46,7 +46,7 @@ static void *eng_copy[ENG_TABLE];      /* what client.so gets */
 static fn_initialize real_initialize;
 static fn_txfer real_txfer;
 static fn_msg real_weaponlist, real_health, real_battery, real_saytext, real_custweapon,
-    real_weaponspr, real_statustext, real_statusvalue;
+    real_weaponspr, real_statustext, real_statusvalue, real_scoreinfo;
 
 static struct {
     char name[64];
@@ -171,6 +171,21 @@ static int msg_statusvalue(const char *name, int size, void *buf)
     return real_statusvalue ? real_statusvalue(name, size, buf) : 1;
 }
 
+/* Sven ScoreInfo: byte player, float score, long deaths, float health,
+ * float armor (-128 hidden, -1 dead), ... (svencoop_sdk dlls/player.cpp) */
+static int msg_scoreinfo(const char *name, int size, void *buf)
+{
+    const unsigned char *b = buf;
+    if (size >= 17) {
+        float frags, health, armor;
+        memcpy(&frags, b + 1, 4);
+        memcpy(&health, b + 9, 4);
+        memcpy(&armor, b + 13, 4);
+        hud_player_score(b[0], frags, health, armor);
+    }
+    return real_scoreinfo ? real_scoreinfo(name, size, buf) : 1;
+}
+
 static int hook_user_msg(const char *name, fn_msg fn)
 {
     static const struct { const char *name; fn_msg *real, ours; } m[] = {
@@ -182,6 +197,7 @@ static int hook_user_msg(const char *name, fn_msg fn)
         {"WeaponSpr", &real_weaponspr, msg_weaponspr},
         {"StatusText", &real_statustext, msg_statustext},
         {"StatusValue", &real_statusvalue, msg_statusvalue},
+        {"ScoreInfo", &real_scoreinfo, msg_scoreinfo},
     };
     unsigned i;
     for (i = 0; i < sizeof(m) / sizeof(m[0]); i++)
