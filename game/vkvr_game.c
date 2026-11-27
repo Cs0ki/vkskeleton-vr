@@ -598,6 +598,9 @@ static void view_matrix(const float *org, const float *fru, int inv, float *m)
 #define ENT_ANGLES 2900
 #define ENT_MODEL 2964       /* model_t * */
 
+static float aim_hit[3]; /* where the laser hit, world */
+static int aim_hit_ok;
+
 #define ENG_PM_TRACELINE 59
 typedef void *(*fn_traceline)(float *start, float *end, int flags, int hull, int ignore);
 
@@ -622,6 +625,8 @@ static void converge_aim(const float *org0, const float *from, const float *dir)
     if (!tr)
         return;
     memcpy(hit, (char *)tr + 20, sizeof(hit)); /* pmtrace_t.endpos */
+    memcpy(aim_hit, hit, sizeof(hit));
+    aim_hit_ok = 1;
     for (k = 0; k < 3; k++)
         d[k] = hit[k] - org0[k];
     l = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
@@ -711,6 +716,51 @@ static void return_angles(float *p)
     aim_lent = 0;
     if (p)
         p[4] = own_angles[1]; /* the client built this view from the aim */
+}
+
+#define ENG_GET_ENTITY_BY_INDEX 53
+/* Where the name/health label floats: above the player the status text
+ * names, else above the point the laser hit when the text appeared (held
+ * until it changes). Sent in LOCAL space: world -> head eye space (the view
+ * p is drawn from) -> head pose (q, pos). */
+static void label_place(struct vkvr_shm *s, const float *p, const float *q, const float *pos)
+{
+    static float anchor[3];
+    static uint32_t anchor_seq;
+    static int anchor_ok;
+    void *const *eng = weapons_engine();
+    int player = hud_label_player(), r;
+    float v[16], e[3], m[3][3];
+    char *ent;
+
+    if (!hud_label_on()) {
+        s->label_on = 0;
+        anchor_ok = 0;
+        return;
+    }
+    if (player > 0 && eng && eng[ENG_GET_ENTITY_BY_INDEX] &&
+        (ent = ((void *(*)(int))eng[ENG_GET_ENTITY_BY_INDEX])(player))) {
+        memcpy(anchor, ent + ENT_ORIGIN, sizeof(anchor));
+        anchor[2] += 48.0f; /* origin is the hull's middle: above the head */
+        anchor_ok = 1;
+    } else if ((!anchor_ok || anchor_seq != s->label.seq) && aim_hit_ok) {
+        memcpy(anchor, aim_hit, sizeof(anchor));
+        anchor[2] += 24.0f;
+        anchor_seq = s->label.seq;
+        anchor_ok = 1;
+    }
+    if (!anchor_ok) {
+        s->label_on = 0;
+        return;
+    }
+    view_matrix(p, p + 6, 0, v);
+    for (r = 0; r < 3; r++)
+        e[r] = (v[r] * anchor[0] + v[4 + r] * anchor[1] + v[8 + r] * anchor[2] + v[12 + r]) /
+               UNITS_PER_M;
+    quat_matrix(q, m);
+    for (r = 0; r < 3; r++)
+        s->label_pos[r] = m[r][0] * e[0] + m[r][1] * e[1] + m[r][2] * e[2] + pos[r];
+    s->label_on = 1;
 }
 
 void vkx_view(float *p)
@@ -927,6 +977,7 @@ void vkx_view(float *p)
             converge_aim(org0, wf, wd);
         }
     }
+    label_place(s, p, q, pos);
 }
 
 /* HL SDK usercmd_t offsets and IN_* button bits */

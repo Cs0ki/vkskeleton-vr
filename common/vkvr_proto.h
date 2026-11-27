@@ -39,7 +39,7 @@ static inline socklen_t vkvr_socket_addr(struct sockaddr_un *a)
     return (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + n);
 }
 #define VKVR_MAGIC 0x52564b56u /* "VKVR" */
-#define VKVR_VERSION 7u
+#define VKVR_VERSION 8u
 #define VKVR_IMAGES 3u
 #define VKVR_NONE 0xffffffffu
 
@@ -127,4 +127,9 @@ struct vkvr_shm {
     struct vkvr_icon wheel_icon[VKVR_WHEEL_MAX];
     /* left wrist: health/armour (inside of the wrist), chat (like a watch) */
     struct vkvr_panel vitals, chat;
+    /* who/what you aim at (the game's status text): name, health; floats
+     * at label_pos (LOCAL space, metres) while label_on */
+    struct vkvr_panel label;
+    float label_pos[3];
+    uint32_t label_on;
 };

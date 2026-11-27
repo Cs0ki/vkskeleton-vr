@@ -111,7 +111,7 @@ typedef struct {
     uint32_t count, w, h, seq;
     XrSwapchainImageVulkan2KHR img[MAX_IMAGES];
 } wrist_t;
-static wrist_t chat_panel, vitals_panel;
+static wrist_t chat_panel, vitals_panel, label_panel;
 
 /* weapon wheel */
 /* one atlas image: a cell per weapon, each shown as its own floating quad */
@@ -452,8 +452,11 @@ static void disconnect_game(void)
         xrDestroySwapchain(chat_panel.sc);
     if (vitals_panel.sc != XR_NULL_HANDLE)
         xrDestroySwapchain(vitals_panel.sc);
+    if (label_panel.sc != XR_NULL_HANDLE)
+        xrDestroySwapchain(label_panel.sc);
     memset(&chat_panel, 0, sizeof(chat_panel));
     memset(&vitals_panel, 0, sizeof(vitals_panel));
+    memset(&label_panel, 0, sizeof(label_panel));
     if (wheel_swapchain != XR_NULL_HANDLE) {
         xrDestroySwapchain(wheel_swapchain);
         wheel_swapchain = XR_NULL_HANDLE;
@@ -523,8 +526,8 @@ static int create_game_swapchain(void)
         hud_images[i].type = XR_TYPE_SWAPCHAIN_IMAGE_VULKAN2_KHR;
     XR_CHECK(xrEnumerateSwapchainImages(hud_swapchain, MAX_IMAGES, &hud_count,
                                         (XrSwapchainImageBaseHeader *)hud_images));
-    for (k = 0; k < 2; k++) {
-        wrist_t *c = k ? &vitals_panel : &chat_panel;
+    for (k = 0; k < 3; k++) {
+        wrist_t *c = k == 2 ? &label_panel : k ? &vitals_panel : &chat_panel;
         sci.width = VKVR_PANEL_W;
         sci.height = VKVR_PANEL_H;
         XR_CHECK(xrCreateSwapchain(session, &sci, &c->sc));
@@ -1235,8 +1238,9 @@ static void frame(void)
     XrCompositionLayerProjection layer = {XR_TYPE_COMPOSITION_LAYER_PROJECTION};
     XrCompositionLayerQuad quad = {XR_TYPE_COMPOSITION_LAYER_QUAD};
     XrCompositionLayerQuad wrist = {XR_TYPE_COMPOSITION_LAYER_QUAD};
+    XrCompositionLayerQuad label = {XR_TYPE_COMPOSITION_LAYER_QUAD};
     XrCompositionLayerQuad items[VKVR_WHEEL_MAX];
-    const XrCompositionLayerBaseHeader *layers[3 + VKVR_WHEEL_MAX];
+    const XrCompositionLayerBaseHeader *layers[4 + VKVR_WHEEL_MAX];
     XrPosef pose[2];
     XrFovf fov[2];
     int e;
@@ -1250,6 +1254,7 @@ static void frame(void)
     if (shm) {
         panel_update(&vitals_panel, &shm->vitals);
         panel_update(&chat_panel, &shm->chat);
+        panel_update(&label_panel, &shm->label);
     }
     if (fs.shouldRender && copy_latest_frame(pose, fov)) {
         for (e = 0; e < 2; e++) {
@@ -1311,13 +1316,32 @@ static void frame(void)
                 }
             }
         }
+        if (shm && shm->label_on && label_panel.w && label_panel.h && head_ok) {
+            /* name/health of what you aim at, beside it, turned to face you */
+            XrVector3f at = {shm->label_pos[0], shm->label_pos[1], shm->label_pos[2]};
+            float dx = head_pose.position.x - at.x, dz = head_pose.position.z - at.z;
+            float dist = sqrtf(dx * dx + dz * dz), yaw = atan2f(dx, dz);
+            label.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+            label.space = local_space;
+            label.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+            label.subImage.swapchain = label_panel.sc;
+            label.subImage.imageRect.extent.width = (int32_t)label_panel.w;
+            label.subImage.imageRect.extent.height = (int32_t)label_panel.h;
+            label.pose.orientation.y = sinf(yaw * 0.5f); /* quad's +Z towards the head */
+            label.pose.orientation.w = cosf(yaw * 0.5f);
+            label.pose.position = at;
+            /* readable far away: grows with distance */
+            label.size.width = fmaxf(0.35f, dist * 0.12f) * (float)label_panel.w / VKVR_PANEL_W;
+            label.size.height = label.size.width * (float)label_panel.h / (float)label_panel.w;
+            layers[fei.layerCount++] = (const XrCompositionLayerBaseHeader *)&label;
+        }
         if (wheel_open && wheel_drawn != -2) {
             /* each weapon floats on its own: a gentle bob, the one under the
              * hand grows and comes towards you */
             float t = (float)(fs.predictedDisplayTime % 100000000000LL) * 1e-9f;
             int k, n = wheel_entries();
             for (k = 0; k < n && fei.layerCount < max_layers &&
-                        fei.layerCount < 3 + VKVR_WHEEL_MAX; k++) {
+                        fei.layerCount < 4 + VKVR_WHEEL_MAX; k++) {
                 XrCompositionLayerQuad *q = &items[k];
                 float x, y, big = k == wheel_sel ? 1.3f : 1.0f;
                 XrPosef off = {{0, 0, 0, 1}, {0, 0, 0}};

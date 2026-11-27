@@ -55,6 +55,8 @@ hidden in memory; the files are not changed).
 Screen shake (explosions, some weapons) is turned off in VR, and nothing the
 game does to the view angles (recoil, concussion, forced angles, teleports)
 turns the VR view: only your head and the right stick do.
+Aim at a player or creature and the game's status text (name, health)
+floats above it.
 
 Tips: set the game's FOV to ~110–120 (`default_fov 115`) so the engine does
 not cull what the eyes see at the edges.

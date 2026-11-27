@@ -36,7 +36,15 @@ static const uint8_t hud_blue[3] = {100, 130, 200};
 static const uint8_t hud_red[3] = {250, 0, 0};
 static const uint8_t chat_white[3] = {230, 230, 230};
 
-static int health = -1, armor = -1, vitals_dirty = 1, chat_dirty = 1;
+static int health = -1, armor = -1, vitals_dirty = 1, chat_dirty = 1, label_dirty = 1;
+
+/* status bar (what you aim at): the server's format lines and values */
+#define STATUS_LINES 4
+#define STATUS_VALUES 32
+#define STATUS_MAX 128
+#define ENG_GET_PLAYER_INFO 21           /* cl_enginefunc_t pfnGetPlayerInfo */
+static char status_fmt[STATUS_LINES][STATUS_MAX], status_line[STATUS_LINES][STATUS_MAX];
+static int status_val[STATUS_VALUES] = {1}, status_player;
 static char chat[CHAT_LINES][CHAT_MAX]; /* keeps colour codes 1..4 */
 static int chat_n;
 static double chat_scroll_at;
@@ -158,6 +166,105 @@ out:
         fprintf(stderr, "vkvr: console font (gfx.wad CONCHARS) not found\n");
     free(d);
 }
+
+/* ---------------------------------------------------------- status bar */
+
+void hud_status_text(int line, const char *text, int len)
+{
+    if (line < 0 || line >= STATUS_LINES)
+        return;
+    snprintf(status_fmt[line], STATUS_MAX, "%.*s", len, text);
+    label_dirty = 1;
+}
+
+void hud_status_value(int index, int value)
+{
+    if (index < 1 || index >= STATUS_VALUES)
+        return;
+    status_val[index] = value;
+    label_dirty = 1;
+}
+
+static const char *player_name(int index)
+{
+    void *const *eng = weapons_engine();
+    struct { char *name; char rest[60]; } info; /* hud_player_info_t */
+    memset(&info, 0, sizeof(info));
+    if (eng && eng[ENG_GET_PLAYER_INFO] && index > 0)
+        ((void (*)(int, void *))eng[ENG_GET_PLAYER_INFO])(index, &info);
+    return info.name ? info.name : "******";
+}
+
+/* Fill in the format lines as CHudStatusBar::ParseStatusString does:
+ * "<cond> text %p1 %i2\n..." -- a part shows when value <cond> != 0;
+ * %pN = name of player N, %iN = number. Returns the player named, or 0. */
+static int parse_status(void)
+{
+    int l, player = 0;
+    for (l = 0; l < STATUS_LINES; l++) {
+        const char *src = status_fmt[l];
+        char *dst = status_line[l], *end = status_line[l] + STATUS_MAX - 1;
+        while (*src) {
+            int idx;
+            while (*src == '\n')
+                src++;
+            idx = atoi(src);
+            if (idx < 0 || idx >= STATUS_VALUES || !status_val[idx]) {
+                while (*src && *src != '\n')
+                    src++;
+                continue;
+            }
+            while (*src >= '0' && *src <= '9')
+                src++;
+            while (*src && *src != '\n' && dst < end) {
+                char t, rep[64] = "";
+                const char *c;
+                if (*src != '%') {
+                    *dst++ = *src++;
+                    continue;
+                }
+                t = *++src;
+                if (t == '%') {
+                    *dst++ = '%', src++;
+                    continue;
+                }
+                if (t)
+                    src++;
+                idx = atoi(src);
+                while (*src >= '0' && *src <= '9')
+                    src++;
+                if (idx < 0 || idx >= STATUS_VALUES)
+                    continue;
+                if (t == 'p') {
+                    snprintf(rep, sizeof(rep), "%s", player_name(status_val[idx]));
+                    player = status_val[idx];
+                } else if (t == 'i') {
+                    snprintf(rep, sizeof(rep), "%d", status_val[idx]);
+                }
+                for (c = rep; *c && dst < end; c++)
+                    *dst++ = *c;
+            }
+        }
+        *dst = 0;
+        dst = status_line[l]; /* centred later: no edge spaces */
+        while (*dst == ' ')
+            memmove(dst, dst + 1, strlen(dst));
+        for (dst += strlen(dst); dst > status_line[l] && dst[-1] == ' '; )
+            *--dst = 0;
+    }
+    return player;
+}
+
+int hud_label_on(void)
+{
+    int l;
+    for (l = 0; l < STATUS_LINES; l++)
+        if (status_line[l][0])
+            return 1;
+    return 0;
+}
+
+int hud_label_player(void) { return status_player; }
 
 /* -------------------------------------------------------------- drawing */
 
@@ -305,6 +412,47 @@ static void render_chat(struct vkvr_panel *p)
         p->h = (uint32_t)(y + 6); /* only the rows in use (rows are top-down) */
 }
 
+/* the status lines, centred, one row each */
+static void render_label(struct vkvr_panel *p)
+{
+    int l, y = 6, rows = 0, wmax = 0;
+    const unsigned char *t;
+
+    for (l = 0; l < STATUS_LINES; l++) {
+        int w = 0;
+        if (!status_line[l][0])
+            continue;
+        for (t = (const unsigned char *)status_line[l]; *t; t++)
+            w += glyph_w(*t);
+        wmax = w > wmax ? w : wmax;
+        rows++;
+    }
+    p->w = VKVR_PANEL_W;
+    p->h = 0;
+    if (!rows || font_state != 1)
+        return;
+    p->h = (uint32_t)(rows * font_rowh * SCALE + 12);
+    if (p->h > VKVR_PANEL_H)
+        p->h = VKVR_PANEL_H;
+    if (wmax + 16 < (int)p->w)
+        p->w = (uint32_t)(wmax + 16);
+    plate(p);
+    for (l = 0, rows = 0; l < STATUS_LINES && y + font_rowh * SCALE <= (int)p->h; l++) {
+        int x, w = 0;
+        if (!status_line[l][0])
+            continue;
+        rows++;
+        for (t = (const unsigned char *)status_line[l]; *t; t++)
+            w += glyph_w(*t);
+        x = ((int)p->w - w) / 2;
+        for (t = (const unsigned char *)status_line[l]; *t && x + glyph_w(*t) <= (int)p->w; t++) {
+            draw_glyph(p, *t, x, y, rows == 1 ? hud_blue : chat_white); /* top row: the name */
+            x += glyph_w(*t);
+        }
+        y += font_rowh * SCALE;
+    }
+}
+
 static void publish(struct vkvr_panel *dst, void (*render)(struct vkvr_panel *))
 {
     static struct vkvr_panel tmp; /* drawn here, then copied in one go */
@@ -319,7 +467,7 @@ static void publish(struct vkvr_panel *dst, void (*render)(struct vkvr_panel *))
 
 void hud_reset_publish(void)
 {
-    vitals_dirty = chat_dirty = 1;
+    vitals_dirty = chat_dirty = label_dirty = 1;
 }
 
 void hud_update(struct vkvr_shm *s)
@@ -341,5 +489,10 @@ void hud_update(struct vkvr_shm *s)
     if (chat_dirty) {
         publish(&s->chat, render_chat);
         chat_dirty = 0;
+    }
+    if (label_dirty) {
+        status_player = parse_status();
+        publish(&s->label, render_label);
+        label_dirty = 0;
     }
 }

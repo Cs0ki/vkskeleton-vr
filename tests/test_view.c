@@ -11,6 +11,7 @@ static void *fake_eng[ENG_TABLE];
 static float eng_ang[3];
 static void fake_get_angles(float *a) { memcpy(a, eng_ang, sizeof(eng_ang)); }
 static void fake_set_angles(float *a) { memcpy(eng_ang, a, sizeof(eng_ang)); }
+static void fake_player_info(int i, void *info) { *(const char **)info = i == 3 ? "Bob" : NULL; }
 static float fake_tr[16]; /* pmtrace_t: wall at x = 200 */
 static void *fake_trace(float *st, float *end, int fl, int hull, int ign)
 {
@@ -149,6 +150,37 @@ int main(void)
             vkx_view(p);
             assert(fabsf(p[4] - 30) < 1e-2f);
         }
+    }
+    { /* status bar: format as the server sends it -> label lines */
+        static const char fmt[] = "1 %p1\n2 Health: %i2%%\n9 hidden %i2";
+        fake_eng[ENG_GET_PLAYER_INFO] = (void *)fake_player_info;
+        hud_status_value(1, 3);
+        hud_status_value(2, 87);
+        hud_status_text(1, fmt, sizeof(fmt));
+        assert(parse_status() == 3);
+        assert(!strcmp(status_line[1], "Bob Health: 87%"));
+        assert(hud_label_on());
+        hud_status_text(1, "", 1);
+        parse_status();
+        assert(!hud_label_on());
+    }
+    { /* label position: a point 100 units in front of the head's view lands
+       * 100/39.37 m along the head's -Z in LOCAL space */
+        static struct vkvr_shm sh;
+        float p[16] = {0, 0, 64, 0, 0, 0, 1, 0, 0, 0, -1, 0, 0, 0, 1, 0};
+        float q[4] = {0, 0, 0, 1}, pos[3] = {0.1f, 1.6f, -0.2f};
+        status_val[1] = 0; /* no player: use the laser hit */
+        snprintf(status_line[0], STATUS_MAX, "monster");
+        status_player = 0;
+        aim_hit[0] = 100, aim_hit[1] = 0, aim_hit[2] = 64 - 24;
+        aim_hit_ok = 1;
+        label_place(&sh, p, q, pos);
+        assert(sh.label_on);
+        assert(fabsf(sh.label_pos[0] - 0.1f) < 1e-3f && fabsf(sh.label_pos[1] - 1.6f) < 1e-3f &&
+               fabsf(sh.label_pos[2] - (-0.2f - 100 / UNITS_PER_M)) < 1e-3f);
+        status_line[0][0] = 0;
+        label_place(&sh, p, q, pos);
+        assert(!sh.label_on);
     }
     puts("view ok");
     return 0;

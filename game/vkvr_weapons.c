@@ -46,7 +46,7 @@ static void *eng_copy[ENG_TABLE];      /* what client.so gets */
 static fn_initialize real_initialize;
 static fn_txfer real_txfer;
 static fn_msg real_weaponlist, real_health, real_battery, real_saytext, real_custweapon,
-    real_weaponspr;
+    real_weaponspr, real_statustext, real_statusvalue;
 
 static struct {
     char name[64];
@@ -149,6 +149,24 @@ static int msg_saytext(const char *name, int size, void *buf)
     return real_saytext ? real_saytext(name, size, buf) : 1;
 }
 
+/* StatusText: byte line, string; StatusValue: byte index, short value
+ * (svencoop_sdk cl_dll/statusbar.cpp) */
+static int msg_statustext(const char *name, int size, void *buf)
+{
+    const unsigned char *b = buf;
+    if (size >= 2)
+        hud_status_text(b[0], (const char *)b + 1, size - 1);
+    return real_statustext ? real_statustext(name, size, buf) : 1;
+}
+
+static int msg_statusvalue(const char *name, int size, void *buf)
+{
+    const unsigned char *b = buf;
+    if (size >= 3)
+        hud_status_value(b[0], (int16_t)(b[1] | b[2] << 8));
+    return real_statusvalue ? real_statusvalue(name, size, buf) : 1;
+}
+
 static int hook_user_msg(const char *name, fn_msg fn)
 {
     static const struct { const char *name; fn_msg *real, ours; } m[] = {
@@ -158,6 +176,8 @@ static int hook_user_msg(const char *name, fn_msg fn)
         {"SayText", &real_saytext, msg_saytext},
         {"CustWeapon", &real_custweapon, msg_custweapon},
         {"WeaponSpr", &real_weaponspr, msg_weaponspr},
+        {"StatusText", &real_statustext, msg_statustext},
+        {"StatusValue", &real_statusvalue, msg_statusvalue},
     };
     unsigned i;
     for (i = 0; i < sizeof(m) / sizeof(m[0]); i++)

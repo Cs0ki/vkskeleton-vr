@@ -1,6 +1,6 @@
 /* Wrist HUD panels against the game's files; run from the Sven Co-op folder:
  *   gcc -w -o /tmp/test_hud tests/test_hud.c && (cd "$SVEN_DIR" && /tmp/test_hud [out_dir])
- * Writes vitals.ppm / chat.ppm (premultiplied, over black) to out_dir. */
+ * Writes vitals.ppm / chat.ppm / label.ppm (premultiplied, over black) to out_dir. */
 #include "../game/vkvr_weapons.c"
 #include "../game/vkvr_hud.c"
 #include <assert.h>
@@ -33,14 +33,18 @@ int main(int argc, char **argv)
     hud_set_armor(45);
     hud_add_chat("\x02Gordon: \x01hello from the wrist", 34);
     hud_add_chat("\x02" "Barney: \x01" "a much longer line that has to wrap because it does not fit in one row of the panel at all", 120);
+    hud_status_value(2, 87);
+    hud_status_text(1, "1 Zombie\n2 Health: %i2", 24); /* a monster: no %p */
     hud_update(&s);
     assert(sprites_state == 1 && font_state == 1);
+    assert(s.label.h && lit(&s.label) > 200);
     assert(s.vitals.seq == 2 && s.vitals.w == VITALS_W && lit(&s.vitals) > 500);
     assert(s.chat.seq == 2 && lit(&s.chat) > 500);
     printf("vitals lit %d, chat lit %d\n", lit(&s.vitals), lit(&s.chat));
     if (argc > 1) {
         ppm(argv[1], "vitals.ppm", &s.vitals);
         ppm(argv[1], "chat.ppm", &s.chat);
+        ppm(argv[1], "label.ppm", &s.label);
     }
     hud_update(&s);                 /* nothing changed: not republished */
     assert(s.vitals.seq == 2);
