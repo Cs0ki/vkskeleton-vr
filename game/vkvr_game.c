@@ -770,32 +770,96 @@ static int laser_player(const float *from, const float *dir, float maxd)
  * names, else above the point the laser hit when the text appeared (held
  * until it changes). Sent in LOCAL space: world -> head eye space (the view
  * p is drawn from) -> head pose (q, pos). */
+#define ENT_MINS 812          /* curstate.mins, maxs: the entity's box */
+#define ENT_MAXS 824
+#define MAX_ENTITIES 2048
+
+static char *entity(int i)
+{
+    void *const *eng = weapons_engine();
+    return eng && eng[ENG_GET_ENTITY_BY_INDEX] && i > 0
+               ? ((void *(*)(int))eng[ENG_GET_ENTITY_BY_INDEX])(i) : NULL;
+}
+
+/* Is entity e in this update (not gone, not out of view)? */
+static int entity_live(const char *e)
+{
+    void *const *eng = weapons_engine();
+    char *me;
+    void *model;
+    int msg, mymsg;
+    if (!e || !eng || !eng[ENG_GET_LOCAL_PLAYER] ||
+        !(me = ((void *(*)(void))eng[ENG_GET_LOCAL_PLAYER])()))
+        return 0;
+    memcpy(&model, e + ENT_MODEL, sizeof(model));
+    memcpy(&msg, e + ENT_MESSAGENUM, 4);
+    memcpy(&mymsg, me + ENT_MESSAGENUM, 4);
+    return model && msg == mymsg && e != me;
+}
+
+/* The entity whose box holds the point (8 units slack), smallest box first. */
+static int entity_at(const float *pt)
+{
+    int i, best = 0;
+    float bv = 1e30f;
+    for (i = 1; i < MAX_ENTITIES; i++) {
+        char *e = entity(i);
+        float o[3], mn[3], mx[3], vol;
+        int k, in = 1;
+        if (!entity_live(e))
+            continue;
+        memcpy(o, e + ENT_ORIGIN, 12);
+        memcpy(mn, e + ENT_MINS, 12);
+        memcpy(mx, e + ENT_MAXS, 12);
+        for (k = 0; k < 3; k++)
+            in &= pt[k] >= o[k] + mn[k] - 8.0f && pt[k] <= o[k] + mx[k] + 8.0f;
+        vol = (mx[0] - mn[0]) * (mx[1] - mn[1]) * (mx[2] - mn[2]);
+        if (in && vol > 0 && vol < bv)
+            bv = vol, best = i;
+    }
+    return best;
+}
+
+/* Where the name/health label floats: beside the entity the text is about
+ * (found when the text comes: the player on the laser, or the entity at
+ * the laser's hit point), following it until the text fades; else at the
+ * hit point. Sent in LOCAL space: world -> head eye space (the view p is
+ * drawn from) -> head pose (q, pos). */
 static void label_place(struct vkvr_shm *s, const float *p, const float *q, const float *pos)
 {
     static float anchor[3];
     static uint32_t anchor_seq;
-    static int anchor_ok;
-    void *const *eng = weapons_engine();
-    int player = aim_target ? aim_target : hud_label_player(), r;
+    static int anchor_ok, about;
+    int r;
     float v[16], e[3], m[3][3];
     char *ent;
 
     if (!hud_label_on()) {
         s->label_on = 0;
         anchor_ok = 0;
+        about = 0;
         return;
     }
-    if (player > 0 && eng && eng[ENG_GET_ENTITY_BY_INDEX] &&
-        (ent = ((void *(*)(int))eng[ENG_GET_ENTITY_BY_INDEX])(player))) {
-        memcpy(anchor, ent + ENT_ORIGIN, sizeof(anchor));
-        for (r = 0; r < 3; r++) /* beside the player, to your right of them */
-            anchor[r] += p[9 + r] * 24.0f; /* just past the body (radius 16) */
-        anchor[2] += 16.0f; /* origin is the hull's middle: chest height */
-        anchor_ok = 1;
-    } else if ((!anchor_ok || anchor_seq != s->label.seq) && aim_hit_ok) {
-        memcpy(anchor, aim_hit, sizeof(anchor));
-        anchor[2] += 24.0f;
+    if (anchor_seq != s->label.seq || !anchor_ok) { /* new text: what about? */
         anchor_seq = s->label.seq;
+        about = aim_target ? aim_target : hud_label_player();
+        if (!about && aim_hit_ok)
+            about = entity_at(aim_hit);
+        if (!about && aim_hit_ok) {
+            memcpy(anchor, aim_hit, sizeof(anchor));
+            anchor[2] += 24.0f;
+            anchor_ok = 1;
+        }
+    }
+    if (about && entity_live(ent = entity(about))) {
+        float o[3], mn[3], mx[3], side;
+        memcpy(o, ent + ENT_ORIGIN, 12);
+        memcpy(mn, ent + ENT_MINS, 12);
+        memcpy(mx, ent + ENT_MAXS, 12);
+        side = fmaxf(fmaxf(-mn[0], mx[0]), fmaxf(-mn[1], mx[1])) + 8.0f;
+        for (r = 0; r < 3; r++) /* box centre, then out to your right of it */
+            anchor[r] = o[r] + (mn[r] + mx[r]) * 0.5f + p[9 + r] * side;
+        anchor[2] += (mx[2] - mn[2]) * 0.25f; /* upper body */
         anchor_ok = 1;
     }
     if (!anchor_ok) {

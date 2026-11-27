@@ -155,12 +155,8 @@ static int msg_saytext(const char *name, int size, void *buf)
 static int msg_statustext(const char *name, int size, void *buf)
 {
     const unsigned char *b = buf;
-    static int logged;
-    if (size >= 2) {
-        if (logged++ < 4) /* what the server sends, for the label */
-            fprintf(stderr, "vkvr: StatusText line %d: \"%.*s\"\n", b[0], size - 1, (const char *)b + 1);
+    if (size >= 2)
         hud_status_text(b[0], (const char *)b + 1, size - 1);
-    }
     return real_statustext ? real_statustext(name, size, buf) : 1;
 }
 
@@ -190,42 +186,10 @@ static int msg_hudtext(const char *name, int size, void *buf)
         memcpy(&x, m + 12, 4);
         memcpy(&hold, m + 28, 4);
         memcpy(&text, m + 40, sizeof(text));
-        {   /* shortcut: diagnostic for the aim info label; remove once confirmed */
-            static int logged;
-            if (logged++ < 40)
-                fprintf(stderr, "vkvr: HudText %s x %.4f y %.4f hold %.3f rgb %d,%d,%d: \"%.60s\"\n",
-                        n, x, *(const float *)(m + 16), hold, m[8], m[9], m[10], text ? text : "(null)");
-        }
         if (text && fabsf(x - 0.04f) < 0.001f && fabsf(hold - 1.75f) < 0.01f)
             hud_info_text(text, m[8], m[9], m[10]); /* colour 2, the brighter */
     }
     return real_hudtext ? real_hudtext(name, size, buf) : 1;
-}
-
-/* shortcut: diagnostic, to find the message with monster name/health.
- * Logs the first 3 of every other message; remove once found. */
-static struct { char name[32]; fn_msg fn; int count; } traced[256];
-static int ntraced;
-
-static int msg_trace(const char *name, int size, void *buf)
-{
-    int i, k;
-    for (i = 0; i < ntraced; i++)
-        if (name && !strcmp(traced[i].name, name))
-            break;
-    if (i == ntraced)
-        return 1;
-    if (traced[i].count++ < 3) {
-        const unsigned char *b = buf;
-        fprintf(stderr, "vkvr: msg %s (%d):", name, size);
-        for (k = 0; k < size && k < 48; k++)
-            fprintf(stderr, " %02x", b[k]);
-        fprintf(stderr, " |");
-        for (k = 0; k < size && k < 64; k++)
-            fputc(b[k] >= 32 && b[k] < 127 ? b[k] : '.', stderr);
-        fprintf(stderr, "|\n");
-    }
-    return traced[i].fn ? traced[i].fn(name, size, buf) : 1;
 }
 
 static int hook_user_msg(const char *name, fn_msg fn)
@@ -248,11 +212,6 @@ static int hook_user_msg(const char *name, fn_msg fn)
             fn = m[i].ours;
             break;
         }
-    if (i == sizeof(m) / sizeof(m[0]) && name && ntraced < 256 && strlen(name) < 32) {
-        strcpy(traced[ntraced].name, name);
-        traced[ntraced++].fn = fn;
-        fn = msg_trace;
-    }
     return ((fn_hook_user_msg)engine[ENG_HOOK_USER_MSG])(name, fn);
 }
 

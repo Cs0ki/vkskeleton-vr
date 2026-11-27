@@ -238,6 +238,36 @@ int main(void)
             assert(!info_on);
         }
     }
+    { /* a monster (entity 3, box 32x32x72 from its feet) under the laser hit:
+       * the label is about it, and follows it after the laser leaves */
+        static struct vkvr_shm sh;
+        float p[16] = {0, 0, 64, 0, 0, 0, 1, 0, 0, 0, -1, 0, 0, 0, 1, 0};
+        float q[4] = {0, 0, 0, 1}, pos[3] = {0, 0, 0};
+        float mn[3] = {-16, -16, 0}, mx[3] = {16, 16, 72}, x0;
+        fake_player(1, 0, 0, 0, 5);
+        fake_player(2, 0, 500, 0, 5);
+        fake_player(3, 200, 0, 0, 5);
+        memcpy(fake_pl[3] + ENT_MINS, mn, 12);
+        memcpy(fake_pl[3] + ENT_MAXS, mx, 12);
+        aim_target = 0;
+        aim_hit[0] = 185, aim_hit[1] = 2, aim_hit[2] = 40, aim_hit_ok = 1;
+        assert(entity_at(aim_hit) == 3);
+        snprintf(status_line[0], STATUS_MAX, "Enemy:  Zombie");
+        sh.label.seq = 2;
+        label_place(&sh, p, q, pos);
+        assert(sh.label_on);
+        x0 = sh.label_pos[0];
+        /* it walks 100 units to its right (view +x is the world's -y here:
+         * the view's right vector is p[9..11] = (0,-1,0)) */
+        aim_hit_ok = 0;
+        fake_player(3, 200, -100, 0, 5);
+        memcpy(fake_pl[3] + ENT_MINS, mn, 12);
+        memcpy(fake_pl[3] + ENT_MAXS, mx, 12);
+        label_place(&sh, p, q, pos);
+        assert(fabsf(sh.label_pos[0] - (x0 + 100 / UNITS_PER_M)) < 1e-3f);
+        status_line[0][0] = 0;
+        label_place(&sh, p, q, pos);
+    }
     puts("view ok");
     return 0;
 }
