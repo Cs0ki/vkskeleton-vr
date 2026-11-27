@@ -510,6 +510,47 @@ void *vkx_client_symbol(const char *name, void *real)
 }
 
 
+/* Column-major 4x4: o = a * b */
+static void mul4(const float *a, const float *b, float *o)
+{
+    float r[16];
+    int c, w, k;
+    for (c = 0; c < 4; c++)
+        for (w = 0; w < 4; w++) {
+            float v = 0;
+            for (k = 0; k < 4; k++)
+                v += a[k * 4 + w] * b[c * 4 + k];
+            r[c * 4 + w] = v;
+        }
+    memcpy(o, r, sizeof(r));
+}
+
+/* GoldSrc view matrix (world -> GL eye space) from origin and the
+ * forward/right/up vectors of ref_params (p[6..14]); inverse if `inv`. */
+static void view_matrix(const float *org, const float *fru, int inv, float *m)
+{
+    const float *rows[3] = {fru + 3, fru + 6, fru};  /* right, up, -forward */
+    const float sign[3] = {1, 1, -1};
+    int r, c;
+    memset(m, 0, 16 * sizeof(float));
+    for (r = 0; r < 3; r++) {
+        float t = 0;
+        for (c = 0; c < 3; c++) {
+            float v = sign[r] * rows[r][c];
+            if (inv)
+                m[r * 4 + c] = v;               /* transpose */
+            else
+                m[c * 4 + r] = v;
+            t += v * org[c];
+        }
+        if (!inv)
+            m[12 + r] = -t;
+    }
+    if (inv)
+        memcpy(m + 12, org, 3 * sizeof(float)); /* eye -> world: + origin */
+    m[15] = 1.0f;
+}
+
 int vkx_viewmodel(float m[16])
 {
     if (!vm_valid)
@@ -522,7 +563,7 @@ void vkx_view(float *p)
 {
     struct vkvr_shm *s = shm;
     float q[4], pos[3], eq[2][4], ep[2][3], tan[2][4], mv[2], tn[2];
-    float hq[2][4], hp[2][3], vmo[3], body_deg;
+    float hq[2][4], hp[2][3], vmo[3], body_deg, org0[3], fru0[9];
     uint32_t buttons, hv[2];
     float yaw, pitch, roll, sy, cy, sp, cp, sr, cr, body, dx, dy, dz, fwd, right;
     uint32_t seq;
@@ -544,6 +585,10 @@ void vkx_view(float *p)
         memcpy(hv, s->hand_valid, sizeof(hv));
         memcpy(vmo, s->vm_offset, sizeof(vmo));
     } while ((seq & 1) || seq != __atomic_load_n(&s->pose_seq, __ATOMIC_ACQUIRE));
+
+    /* the client placed the viewmodel for this view: keep it */
+    memcpy(org0, p, sizeof(org0));
+    memcpy(fru0, p + 6, sizeof(fru0));
 
     /* weapon wheel */
     weapons_update(s);
@@ -654,6 +699,16 @@ void vkx_view(float *p)
             vm_mat[12 + r] = k[r];
         }
         vm_mat[15] = 1.0f;
+        /* The client built the viewmodel from its own view (mouse angles,
+         * un-moved origin), but the frame is drawn from the head: first
+         * take it back into that view's eye space: D = V_client * V_head^-1 */
+        {
+            float vc[16], vhi[16], dm[16];
+            view_matrix(org0, fru0, 0, vc);
+            view_matrix(p, p + 6, 1, vhi);
+            mul4(vc, vhi, dm);
+            mul4(vm_mat, dm, vm_mat);
+        }
         vm_valid = 1;
     }
 }
