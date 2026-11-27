@@ -13,8 +13,9 @@ in a separate 64-bit helper process that shares eye images and head poses with
 the game. See [docs/DESIGN.md](docs/DESIGN.md) for the architecture and the
 milestone plan.
 
-> **Status:** milestone 5 (in testing) — stereo, 6DoF head tracking (lean and
-> crouch move the camera; the player itself does not move), tracked
+> **Status:** milestone 5 (in testing) — stereo, 6DoF head tracking (room
+> scale: walking around moves the player after you; crouching only lowers
+> the camera), a laser pointer from the right hand, tracked
 > controllers: the weapon is in your right hand and you aim with it; look at
 > your left wrist like a watch for the chat, turn it over (inside of the
 > wrist) for health and armour; the rest of the HUD/menus on a panel in
@@ -23,7 +24,7 @@ milestone plan.
 
 | Control | Action |
 |---|---|
-| Left stick | walk (where you look) |
+| Left stick | walk (where the right hand points) |
 | Right stick left/right | turn (snap 45°; `VKVR_SMOOTH_TURN=1` for smooth) |
 | Right stick click | recentre (forward = where you look now) |
 | Right grip (hold) | weapon select: move the hand onto a weapon, release |

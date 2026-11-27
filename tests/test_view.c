@@ -26,6 +26,35 @@ int main(void)
             e[i] = v[i] * w[0] + v[4 + i] * w[1] + v[8 + i] * w[2] + v[12 + i];
         assert(fabsf(e[0]) < 1e-3f && fabsf(e[1]) < 1e-3f && fabsf(e[2] + 10) < 1e-3f);
     }
+    /* room scale: head steps 0.5 m forward; the player walks after it while
+     * the camera stays with the head */
+    {
+        static struct vkvr_shm sh;
+        float pl[2] = {0, 0}, dt = 0.011f, want = 0.5f * UNITS_PER_M;
+        unsigned char cmd[52];
+        int it;
+        sh.pose_valid = 1;
+        sh.pose_q[3] = 1;
+        sh.eye_q[0][3] = sh.eye_q[1][3] = 1;
+        shm = &sh;
+        for (it = 0; it < 200; it++) {
+            float p[16] = {pl[0], pl[1], 64, 0, 0, 0, 1, 0, 0, 0, -1, 0, 0, 0, 1, dt};
+            float fm, sm, y;
+            sh.pose_p[2] = it ? -0.5f : 0.0f; /* first frame sets the origin */
+            vkx_view(p);
+            if (it > 1)
+                assert(fabsf(p[0] - want) < 1.0f && fabsf(p[1]) < 1.0f); /* camera at the head */
+            memset(cmd, 0, sizeof(cmd));
+            vkx_create_move(dt, cmd, 1);
+            memcpy(&fm, cmd + 16, 4);
+            memcpy(&sm, cmd + 20, 4);
+            y = vr_angles[1] * (float)M_PI / 180.0f;
+            pl[0] += (fm * cosf(y) + sm * sinf(y)) * dt;
+            pl[1] += (fm * sinf(y) - sm * cosf(y)) * dt;
+        }
+        assert(fabsf(pl[0] - want) < ROOM_DEADZONE + 0.5f && fabsf(pl[1]) < 0.5f);
+        printf("room: player %.1f,%.1f (head %.1f)\n", pl[0], pl[1], want);
+    }
     puts("view ok");
     return 0;
 }

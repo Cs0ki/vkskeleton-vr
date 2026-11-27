@@ -72,6 +72,18 @@ static float frame_eq[2][4], frame_ep[2][3], frame_tan[2][4];
 static int yaw0_set;
 static float yaw0, pos0[3];
 
+/* room scale: head offset (body frame: forward, right; game units) the
+ * player has already walked, and what is left for create_move to walk */
+static float room_done[2], room_left[2], room_prev[2];
+static int room_prev_valid;
+#define ROOM_CATCHUP_S 0.12f   /* walk the offset back within ~this time */
+#define ROOM_MAX_SPEED 250.0f
+#define ROOM_DEADZONE 2.0f     /* units: ignore smaller offsets (jitter) */
+
+/* laser pointer: right hand ray in the head's eye space (game units) */
+static int laser_valid;
+static float laser_from[3], laser_dir[3];
+
 /* controls (game thread) */
 static float ctl_move[2];
 static uint32_t ctl_buttons, ctl_prev_buttons;
@@ -158,6 +170,9 @@ static void disconnect(const char *why)
     frame_pose_valid = 0;
     yaw0_set = 0;
     vr_angles_valid = 0;
+    room_prev_valid = 0;
+    room_left[0] = room_left[1] = 0.0f;
+    laser_valid = 0;
     vm_valid = 0;
     select_init = 0;
     retiring = 1;
@@ -551,6 +566,15 @@ static void view_matrix(const float *org, const float *fru, int inv, float *m)
     m[15] = 1.0f;
 }
 
+int vkx_laser(float from[3], float dir[3])
+{
+    if (!laser_valid)
+        return 0;
+    memcpy(from, laser_from, sizeof(laser_from));
+    memcpy(dir, laser_dir, sizeof(laser_dir));
+    return 1;
+}
+
 int vkx_viewmodel(float m[16])
 {
     if (!vm_valid)
@@ -623,6 +647,7 @@ void vkx_view(float *p)
     if (!yaw0_set) {
         yaw0 = yaw; /* the first pose faces where the player faces */
         memcpy(pos0, pos, sizeof(pos0));
+        room_done[0] = room_done[1] = 0.0f;
         yaw0_set = 1;
     }
     /* Head movement since the first pose, in the first pose's facing frame
@@ -635,8 +660,39 @@ void vkx_view(float *p)
     right = dx * cosf(yaw0) - dz * sinf(yaw0);
     fwd = -(dx * sinf(yaw0) + dz * cosf(yaw0));
     body = p[4] * (float)M_PI / 180.0f;
-    p[0] += (fwd * cosf(body) + right * sinf(body)) * UNITS_PER_M;
-    p[1] += (fwd * sinf(body) - right * cosf(body)) * UNITS_PER_M;
+    {
+        /* Room scale: the player walks after the head (create_move), and
+         * whatever it walked along the head offset is taken off the camera
+         * offset, so the camera stays where the head is.  Body frame:
+         * forward (cb, sb), right (sb, -cb). */
+        float cb = cosf(body), sb = sinf(body);
+        float of = fwd * UNITS_PER_M, orr = right * UNITS_PER_M, rf, rr, rl;
+        if (room_prev_valid) {
+            float mx = org0[0] - room_prev[0], my = org0[1] - room_prev[1];
+            float mf = mx * cb + my * sb, mr = mx * sb - my * cb;
+            rf = of - room_done[0];
+            rr = orr - room_done[1];
+            rl = sqrtf(rf * rf + rr * rr);
+            if (mf * mf + mr * mr < 64.0f * 64.0f && rl > 0.01f) { /* not a teleport */
+                float a = (mf * rf + mr * rr) / rl; /* walked towards the head */
+                if (a > rl)
+                    a = rl;
+                if (a > 0) {
+                    room_done[0] += a * rf / rl;
+                    room_done[1] += a * rr / rl;
+                }
+            }
+        }
+        room_prev[0] = org0[0];
+        room_prev[1] = org0[1];
+        room_prev_valid = 1;
+        rf = of - room_done[0];
+        rr = orr - room_done[1];
+        room_left[0] = rf * cb + rr * sb; /* world xy, for create_move */
+        room_left[1] = rf * sb - rr * cb;
+        p[0] += room_left[0];
+        p[1] += room_left[1];
+    }
     p[2] += dy * UNITS_PER_M;
     /* GoldSrc: pitch positive = down, yaw positive = left, roll positive =
      * tilt right; the mouse still turns the body (p[4]). */
@@ -671,6 +727,7 @@ void vkx_view(float *p)
 
     /* right hand: aim direction and viewmodel placement */
     vm_valid = 0;
+    laser_valid = 0;
     if (hv[1]) {
         float hy, hpi, hr, rq[4], d[3], rp[3], m[3][3], k[3];
         int r, c;
@@ -687,6 +744,10 @@ void vkx_view(float *p)
         for (r = 0; r < 3; r++) /* R(q)^T d */
             rp[r] = (m[0][r] * d[0] + m[1][r] * d[1] + m[2][r] * d[2]) * UNITS_PER_M;
         quat_matrix(rq, m);
+        for (r = 0; r < 3; r++) { /* aim ray: the hand's -Z */
+            laser_from[r] = rp[r];
+            laser_dir[r] = -m[r][2];
+        }
         /* vm = [R | rp] * translate(-vm_offset): the weapon's grip, which
          * sits at vm_offset in the game's eye space, goes to the hand */
         memset(vm_mat, 0, sizeof(vm_mat));
@@ -710,6 +771,7 @@ void vkx_view(float *p)
             mul4(vm_mat, dm, vm_mat);
         }
         vm_valid = 1;
+        laser_valid = 1;
     }
 }
 
@@ -746,6 +808,23 @@ void vkx_create_move(float frametime, void *cmd, int active)
         memcpy(&f, c + UC_SIDEMOVE, 4);
         f += ctl_move[0] * STICK_SPEED;
         memcpy(c + UC_SIDEMOVE, &f, 4);
+    }
+    {
+        /* room scale: walk the player towards the head; forward/side are
+         * relative to the command's yaw (the aim we just set) */
+        float lx = room_left[0], ly = room_left[1], l = sqrtf(lx * lx + ly * ly);
+        if (l > ROOM_DEADZONE) {
+            float sp = fminf(l / ROOM_CATCHUP_S, ROOM_MAX_SPEED) / l;
+            float y = vr_angles[1] * (float)M_PI / 180.0f, fm, sm;
+            fm = (lx * cosf(y) + ly * sinf(y)) * sp;
+            sm = (lx * sinf(y) - ly * cosf(y)) * sp;
+            memcpy(&f, c + UC_FORWARDMOVE, 4);
+            f += fm;
+            memcpy(c + UC_FORWARDMOVE, &f, 4);
+            memcpy(&f, c + UC_SIDEMOVE, 4);
+            f += sm;
+            memcpy(c + UC_SIDEMOVE, &f, 4);
+        }
     }
     memcpy(&in, c + UC_BUTTONS, 2);
     for (i = 0; i < sizeof(map) / sizeof(map[0]); i++)
