@@ -136,6 +136,19 @@ int main(void)
             assert(fabsf(eng_ang[1] - own) < 1e-3f);    /* given back */
             assert(fabsf(p[4] - view) < 1e-2f);         /* head and stick turn the view, nothing else */
         }
+        /* weapon recoil script: the server forces the angles we sent (the
+         * aim, 90 deg off the head) plus a kick; the view must not follow */
+        for (it = 0; it < 4; it++) {
+            float p[16];
+            eng_ang[1] = lent_yaw + 2;
+            memset(cmd, 0, sizeof(cmd));
+            vkx_create_move(0.011f, cmd, 1);
+            memset(p, 0, sizeof(p));
+            p[2] = 64, p[3] = eng_ang[0], p[4] = eng_ang[1], p[6] = 1, p[10] = -1, p[14] = 1;
+            p[15] = 0.011f;
+            vkx_view(p);
+            assert(fabsf(p[4] - 130) < 1e-2f);
+        }
     }
     puts("view ok");
     return 0;

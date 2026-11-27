@@ -111,8 +111,10 @@ static int aim_lent;
  * teleport); otherwise only the stick turns it, so effects that wobble the
  * game's angles (concussion, recoil drift) don't turn the world. */
 #define BODY_RESYNC_DEG 30.0f
-static float body_yaw, game_yaw_last;
+#define AIM_ECHO_DEG 20.0f
+static float body_yaw, game_yaw_last, lent_yaw;
 static int body_ok;
+static float yaw_diff(float a, float b) { return fmodf(a - b + 540.0f, 360.0f) - 180.0f; }
 static void return_angles(float *p);
 
 /* game units per metre (GoldSrc: about one unit per inch) */
@@ -777,8 +779,10 @@ void vkx_view(float *p)
     }
     turn_yaw = fmodf(turn_yaw, 360.0f);
     {
-        float jump = fmodf(p[4] - game_yaw_last + 540.0f, 360.0f) - 180.0f;
-        if (!body_ok || fabsf(jump) > BODY_RESYNC_DEG)
+        /* a jump onto the aim we sent is the server forcing our own angles
+         * back (weapon recoil scripts), not a teleport: keep facing */
+        if (!body_ok || (fabsf(yaw_diff(p[4], game_yaw_last)) > BODY_RESYNC_DEG &&
+                         fabsf(yaw_diff(p[4], lent_yaw)) > AIM_ECHO_DEG))
             body_yaw = p[4];
         body_ok = 1;
         game_yaw_last = p[4];
@@ -997,6 +1001,7 @@ void vkx_create_move(float frametime, void *cmd, int active)
         if (!aim_lent && eng && eng[ENG_GET_VIEWANGLES] && eng[ENG_SET_VIEWANGLES]) {
             ((fn_angles)eng[ENG_GET_VIEWANGLES])(own_angles);
             ((fn_angles)eng[ENG_SET_VIEWANGLES])(vr_angles);
+            lent_yaw = vr_angles[1];
             aim_lent = 1;
         }
     }
