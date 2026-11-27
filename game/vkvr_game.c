@@ -368,6 +368,73 @@ static void publish_pending(void)
     pend_idx = VKVR_NONE;
 }
 
+/* vrview: the desktop window shows what the headset sees (left eye) */
+#define ENG_ADD_COMMAND 17
+#define ENG_CMD_ARGC 38
+#define ENG_CMD_ARGV 39
+static int vrview_on, vrview_added;
+
+static void vrview_cmd(void)
+{
+    void *const *eng = weapons_engine();
+    if (eng && ((int (*)(void))eng[ENG_CMD_ARGC])() > 1)
+        vrview_on = atoi(((const char *(*)(int))eng[ENG_CMD_ARGV])(1)) != 0;
+    else
+        vrview_on = !vrview_on;
+    fprintf(stderr, "vkvr: vrview %s\n", vrview_on ? "on: the window shows the headset view"
+                                                   : "off");
+}
+
+static void vrview_register(void)
+{
+    void *const *eng = weapons_engine();
+    if (vrview_added || !eng || !eng[ENG_ADD_COMMAND])
+        return;
+    ((int (*)(const char *, void (*)(void)))eng[ENG_ADD_COMMAND])("vrview", vrview_cmd);
+    vrview_added = 1;
+}
+
+/* The left eye over the window image (PRESENT_SRC after the frame's
+ * render pass), cropped from its middle to the window's shape. */
+static void vrview_blit(VkCommandBuffer cb, VkImage swap_image, VkExtent2D extent,
+                        VkImage eye_image, VkExtent2D eye_target)
+{
+    VkImageBlit b = {0};
+    float ew = eye_target.width / 2.0f, eh = (float)eye_target.height;
+    float a = (float)extent.width / (float)extent.height, cw = ew, ch = eh;
+
+    if (ew / eh > a)
+        cw = eh * a;
+    else
+        ch = ew / a;
+    barrier(cb, eye_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_QUEUE_FAMILY_IGNORED,
+            VK_QUEUE_FAMILY_IGNORED, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+            VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT);
+    barrier(cb, swap_image, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_QUEUE_FAMILY_IGNORED,
+            VK_QUEUE_FAMILY_IGNORED, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+            VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT);
+    b.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    b.srcSubresource.layerCount = 1;
+    b.dstSubresource = b.srcSubresource;
+    b.srcOffsets[0].x = (int32_t)((ew - cw) / 2);
+    b.srcOffsets[0].y = (int32_t)((eh - ch) / 2);
+    b.srcOffsets[1].x = (int32_t)((ew + cw) / 2);
+    b.srcOffsets[1].y = (int32_t)((eh + ch) / 2);
+    b.dstOffsets[1].x = (int32_t)extent.width;
+    b.dstOffsets[1].y = (int32_t)extent.height;
+    b.srcOffsets[1].z = b.dstOffsets[1].z = 1;
+    p_CmdBlitImage(cb, eye_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, swap_image,
+                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, VK_FILTER_LINEAR);
+    barrier(cb, swap_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_QUEUE_FAMILY_IGNORED,
+            VK_QUEUE_FAMILY_IGNORED, VK_ACCESS_TRANSFER_WRITE_BIT, 0,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+}
+
 void vkx_frame_end(VkCommandBuffer cb, VkImage swap_image, VkFormat format,
                    VkExtent2D extent, VkFence fence, const float proj_tan[4],
                    VkImage eye_image, VkExtent2D eye_target,
@@ -377,9 +444,10 @@ void vkx_frame_end(VkCommandBuffer cb, VkImage swap_image, VkFormat format,
     VkImageBlit blit = {0};
 
     (void)format;
-    (void)swap_image;
     (void)proj_tan;
     frame_no++;
+    if (vrview_on && eye_image && swap_image)
+        vrview_blit(cb, swap_image, extent, eye_image, eye_target);
     if (retiring && frame_no >= retire_at) {
         free_images();
         retiring = 0;
@@ -898,6 +966,8 @@ static void label_place(struct vkvr_shm *s, const float *p, const float *q, cons
 void vkx_view(float *p)
 {
     struct vkvr_shm *s = shm;
+
+    vrview_register();
 
     return_angles(p);
     float q[4], pos[3], eq[2][4], ep[2][3], tan[2][4], mv[2], tn[2];
