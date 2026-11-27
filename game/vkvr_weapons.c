@@ -180,6 +180,9 @@ static int msg_hudtext(const char *name, int size, void *buf)
 {
     const char *n = buf;
     const unsigned char *m;
+    static int logged_raw;
+    if (logged_raw++ < 5)
+        fprintf(stderr, "vkvr: HudText message (%d): %.40s\n", size, size > 0 ? (const char *)buf : "");
     if (size >= 1 && engine && memchr(buf, 0, (size_t)size) &&
         (m = ((void *(*)(const char *))engine[ENG_TEXT_MESSAGE_GET])(n[0] == '#' ? n + 1 : n))) {
         float x, hold;
@@ -187,6 +190,12 @@ static int msg_hudtext(const char *name, int size, void *buf)
         memcpy(&x, m + 12, 4);
         memcpy(&hold, m + 28, 4);
         memcpy(&text, m + 40, sizeof(text));
+        {   /* shortcut: diagnostic for the aim info label; remove once confirmed */
+            static int logged;
+            if (logged++ < 40)
+                fprintf(stderr, "vkvr: HudText %s x %.4f y %.4f hold %.3f rgb %d,%d,%d: \"%.60s\"\n",
+                        n, x, *(const float *)(m + 16), hold, m[8], m[9], m[10], text ? text : "(null)");
+        }
         if (text && fabsf(x - 0.04f) < 0.001f && fabsf(hold - 1.75f) < 0.01f)
             hud_info_text(text, m[8], m[9], m[10]); /* colour 2, the brighter */
     }
