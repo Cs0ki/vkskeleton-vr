@@ -31,6 +31,7 @@
 #define ENG_HOOK_USER_MSG 18
 #define ENG_SERVER_CMD 19
 #define ENG_CLIENT_CMD 20
+#define ENG_V_APPLYSHAKE 56
 
 typedef int (*fn_msg)(const char *name, int size, void *buf);
 typedef int (*fn_hook_user_msg)(const char *name, fn_msg fn);
@@ -168,6 +169,13 @@ static int hook_user_msg(const char *name, fn_msg fn)
     return ((fn_hook_user_msg)engine[ENG_HOOK_USER_MSG])(name, fn);
 }
 
+/* Screen shake moves the view and the gun with the camera: in VR that is
+ * the world shaking around you, so the client's V_ApplyShake does nothing. */
+static void no_shake(float *origin, float *angles, float factor)
+{
+    (void)origin, (void)angles, (void)factor;
+}
+
 static int wrap_initialize(void *funcs, int version)
 {
     engine = funcs;
@@ -175,6 +183,7 @@ static int wrap_initialize(void *funcs, int version)
      * client copies its own (smaller) size out of this */
     memcpy(eng_copy, funcs, sizeof(eng_copy));
     eng_copy[ENG_HOOK_USER_MSG] = (void *)hook_user_msg;
+    eng_copy[ENG_V_APPLYSHAKE] = (void *)no_shake;
     return real_initialize(eng_copy, version);
 }
 

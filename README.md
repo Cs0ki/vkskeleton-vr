@@ -52,6 +52,7 @@ the game's view, game units right/up/back, default `4,-6,-10`: change it if
 the gun floats away from your hand). `VKVR_HIDE_HANDS=0` keeps the hands on
 the weapon models (by default meshes textured as hands, arms or gloves are
 hidden in memory; the files are not changed).
+Screen shake (explosions, some weapons) is turned off in VR.
 
 Tips: set the game's FOV to ~110–120 (`default_fov 115`) so the engine does
 not cull what the eyes see at the edges.
