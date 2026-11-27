@@ -119,8 +119,14 @@ static crop_t vitals_crop = {0.0f, 0.86f, 0.42f, 1.0f};
 #define CUT_Y0 0.55f
 
 /* weapon wheel */
-#define WHEEL_PX 512
-#define WHEEL_SIZE_M 0.36f
+/* one atlas image: a cell per weapon, each shown as its own floating quad */
+#define ATLAS_COLS 4
+#define CELL_W 224
+#define CELL_H 96
+#define ATLAS_W (ATLAS_COLS * CELL_W)
+#define ATLAS_H (((VKVR_WHEEL_MAX + ATLAS_COLS - 1) / ATLAS_COLS) * CELL_H)
+#define ITEM_W_M 0.11f
+static uint32_t max_layers = 16;
 static XrSwapchain wheel_swapchain = XR_NULL_HANDLE;
 static uint32_t wheel_count;
 static XrSwapchainImageVulkan2KHR wheel_images[MAX_IMAGES];
@@ -195,7 +201,8 @@ static void create_instance(void)
     if (XR_FAILED(xrGetSystem(instance, &sgi, &system_id)))
         die("no headset found (is the Quest connected to WiVRn?)");
     xrGetSystemProperties(instance, system_id, &sp);
-    printf("system: %s\n", sp.systemName);
+    max_layers = sp.graphicsProperties.maxLayerCount;
+    printf("system: %s (max %u layers)\n", sp.systemName, max_layers);
 }
 
 static void create_vulkan(void)
@@ -529,7 +536,8 @@ static int create_game_swapchain(void)
         XR_CHECK(xrEnumerateSwapchainImages(c->sc, MAX_IMAGES, &c->count,
                                             (XrSwapchainImageBaseHeader *)c->img));
     }
-    sci.width = sci.height = WHEEL_PX;
+    sci.width = ATLAS_W;
+    sci.height = ATLAS_H;
     XR_CHECK(xrCreateSwapchain(session, &sci, &wheel_swapchain));
     for (i = 0; i < MAX_IMAGES; i++)
         wheel_images[i].type = XR_TYPE_SWAPCHAIN_IMAGE_VULKAN2_KHR;
@@ -995,13 +1003,29 @@ static XrPosef pose_mul(XrPosef a, XrPosef b)
     return r;
 }
 
-/* Wheel sector (0 at the top, clockwise) of a point x right, y up. */
-static int wheel_sector(float x, float y, int n)
+/* Where item k of n floats, in the wheel's frame (x right, y up, metres):
+ * a ring around the hand, first item at the top, clockwise. */
+static void wheel_item_pos(int k, int n, float *x, float *y)
 {
-    float a = atan2f(x, y);
-    if (a < 0)
-        a += 2.0f * (float)M_PI;
-    return (int)(a / (2.0f * (float)M_PI / n) + 0.5f) % n;
+    float r = fmaxf(0.12f, n * 0.115f / (2.0f * (float)M_PI));
+    float a = k * 2.0f * (float)M_PI / n;
+    *x = r * sinf(a);
+    *y = r * cosf(a);
+}
+
+/* The item nearest to the hand (wheel frame), or -1 if none is close. */
+static int wheel_pick(float hx, float hy, int n)
+{
+    int k, best = -1;
+    float bd = 0.07f * 0.07f;
+    for (k = 0; k < n; k++) {
+        float x, y, d;
+        wheel_item_pos(k, n, &x, &y);
+        d = (hx - x) * (hx - x) + (hy - y) * (hy - y);
+        if (d < bd)
+            bd = d, best = k;
+    }
+    return best;
 }
 
 /* 3x5 digits 0..9, rows top-down, 3 bits each (MSB left) */
@@ -1020,6 +1044,8 @@ static void blend_px(uint8_t *d, const uint8_t *s)
     }
 }
 
+static uint8_t *atlas_px(int x, int y) { return (uint8_t *)&wheel_px[y * ATLAS_W + x]; }
+
 static void draw_number(int n, int cx, int cy, int sc)
 {
     static const uint8_t white[4] = {255, 255, 255, 255};
@@ -1030,62 +1056,47 @@ static void draw_number(int n, int cx, int cy, int sc)
     for (i = 0; i < len; i++)
         for (y = 0; y < 5 * sc; y++)
             for (x = 0; x < 3 * sc; x++)
-                if (digit_font[buf[i] - '0'][y / sc] & (4 >> (x / sc))) {
-                    int px = x0 + i * 4 * sc + x, py = y0 + y;
-                    if (px >= 0 && py >= 0 && px < WHEEL_PX && py < WHEEL_PX)
-                        blend_px((uint8_t *)&wheel_px[py * WHEEL_PX + px], white);
-                }
+                if (digit_font[buf[i] - '0'][y / sc] & (4 >> (x / sc)))
+                    blend_px(atlas_px(x0 + i * 4 * sc + x, y0 + y), white);
 }
 
-/* Icon `i` (or its number) centred at cx,cy, at most maxw x maxh. */
-static void draw_entry(int i, int cx, int cy, float maxw, float maxh)
+/* Atlas cell k: a backing plate (orange when picked) with the weapon's HUD
+ * icon, or its number when it has none. */
+static void draw_cell(int k, int sel)
 {
-    const struct vkvr_icon *ic = &wheel_icons[i];
-    float sc;
+    const struct vkvr_icon *ic = &wheel_icons[k];
+    int cx0 = (k % ATLAS_COLS) * CELL_W, cy0 = (k / ATLAS_COLS) * CELL_H;
+    uint32_t plate = k == sel ? 0xe61e8ce6u : 0xbf1a1a1au; /* orange / dark, RGBA LE */
     int x, y, w, h;
+    float sc;
 
+    for (y = 0; y < CELL_H; y++)
+        for (x = 0; x < CELL_W; x++) {
+            /* rounded corners: radius 12 px, 3 px transparent margin */
+            int dx = x < 15 ? 15 - x : x > CELL_W - 16 ? x - (CELL_W - 16) : 0;
+            int dy = y < 15 ? 15 - y : y > CELL_H - 16 ? y - (CELL_H - 16) : 0;
+            int in = x >= 3 && y >= 3 && x < CELL_W - 3 && y < CELL_H - 3 &&
+                     dx * dx + dy * dy <= 12 * 12;
+            wheel_px[(cy0 + y) * ATLAS_W + cx0 + x] = in ? plate : 0;
+        }
     if (!ic->w || !ic->h) {
-        draw_number(i + 1, cx, cy, (int)(maxh / 6) > 2 ? (int)(maxh / 6) : 2);
+        draw_number(k + 1, cx0 + CELL_W / 2, cy0 + CELL_H / 2, 10);
         return;
     }
-    sc = maxw / ic->w < maxh / ic->h ? maxw / ic->w : maxh / ic->h;
+    sc = fminf((CELL_W - 24.0f) / ic->w, (CELL_H - 20.0f) / ic->h);
     w = (int)(ic->w * sc);
     h = (int)(ic->h * sc);
     for (y = 0; y < h; y++)
-        for (x = 0; x < w; x++) {
-            int px = cx - w / 2 + x, py = cy - h / 2 + y;
-            const uint8_t *s = ic->rgba + ((int)(y / sc) * ic->w + (int)(x / sc)) * 4;
-            if (px >= 0 && py >= 0 && px < WHEEL_PX && py < WHEEL_PX)
-                blend_px((uint8_t *)&wheel_px[py * WHEEL_PX + px], s);
-        }
+        for (x = 0; x < w; x++)
+            blend_px(atlas_px(cx0 + (CELL_W - w) / 2 + x, cy0 + (CELL_H - h) / 2 + y),
+                     ic->rgba + ((int)(y / sc) * ic->w + (int)(x / sc)) * 4);
 }
 
-/* Draw the wheel (premultiplied RGBA) with sector `sel` highlighted. */
 static void wheel_draw(int sel)
 {
-    int n = wheel_entries(), x, y, k;
-    const float R = WHEEL_PX / 2.0f, rin = 0.40f, rmid = 0.69f;
-
-    for (y = 0; y < WHEEL_PX; y++)
-        for (x = 0; x < WHEEL_PX; x++) {
-            float dx = x - R + 0.5f, dy = R - y - 0.5f;
-            float r = sqrtf(dx * dx + dy * dy) / R;
-            uint32_t c = 0;
-            if (r > rin && r < 0.97f)
-                c = wheel_sector(dx, dy, n) == sel ? 0xe61e8ce6u  /* orange, a 0.9 */
-                                                   : 0xb3191919u; /* dark grey, a 0.7 */
-            else if (r <= rin && sel >= 0)
-                c = 0x99101010u;
-            wheel_px[y * WHEEL_PX + x] = c; /* bytes R,G,B,A little-endian */
-        }
-    for (k = 0; k < n; k++) {
-        float a = k * 2.0f * (float)M_PI / n;
-        float arc = 2.0f * (float)M_PI * rmid * R / n;
-        draw_entry(k, (int)(R + sinf(a) * R * rmid), (int)(R - cosf(a) * R * rmid),
-                   fminf(arc * 0.85f, R * 0.5f), R * 0.22f);
-    }
-    if (sel >= 0) /* the picked weapon, big, in the centre */
-        draw_entry(sel, (int)R, (int)R, R * rin * 1.6f, R * rin * 0.8f);
+    int k, n = wheel_entries();
+    for (k = 0; k < n; k++)
+        draw_cell(k, sel);
 }
 
 static void submit_and_wait(void)
@@ -1120,8 +1131,8 @@ static void wheel_upload(void)
             VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
     bic.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     bic.imageSubresource.layerCount = 1;
-    bic.imageExtent.width = WHEEL_PX;
-    bic.imageExtent.height = WHEEL_PX;
+    bic.imageExtent.width = ATLAS_W;
+    bic.imageExtent.height = ATLAS_H;
     bic.imageExtent.depth = 1;
     vkCmdCopyBufferToImage(cmd, wheel_buf, wheel_images[idx].image,
                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
@@ -1134,8 +1145,8 @@ static void wheel_upload(void)
     XR_CHECK(xrReleaseSwapchainImage(wheel_swapchain, &ri));
 }
 
-/* Alyx-style weapon wheel: hold the right grip, the wheel with your weapons'
- * HUD icons appears at the hand facing you; move the hand towards one,
+/* Alyx-style weapon select: hold the right grip and your weapons' HUD icons
+ * float in a ring around the hand, facing you; move the hand onto one and
  * release to pick it (release in the middle: nothing). */
 static void wheel_update(void)
 {
@@ -1165,8 +1176,7 @@ static void wheel_update(void)
                       hand_pose[1].position.y - wheel_pose.position.y,
                       hand_pose[1].position.z - wheel_pose.position.z}};
         XrVector3f l = pose_mul(inv, d).position; /* in the wheel's frame */
-        wheel_sel = sqrtf(l.x * l.x + l.y * l.y) > 0.04f
-                        ? wheel_sector(l.x, l.y, wheel_entries()) : -1;
+        wheel_sel = wheel_pick(l.x, l.y, wheel_entries());
     }
     if (!held) {
         if (wheel_sel >= 0) {
@@ -1188,7 +1198,7 @@ static void create_wheel_buffer(void)
     VkMemoryRequirements mr;
     VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
 
-    bci.size = WHEEL_PX * WHEEL_PX * 4;
+    bci.size = ATLAS_W * ATLAS_H * 4;
     bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     VK_CHECK(vkCreateBuffer(vk_device, &bci, NULL, &wheel_buf));
     vkGetBufferMemoryRequirements(vk_device, wheel_buf, &mr);
@@ -1247,8 +1257,8 @@ static void frame(void)
     XrCompositionLayerProjection layer = {XR_TYPE_COMPOSITION_LAYER_PROJECTION};
     XrCompositionLayerQuad quad = {XR_TYPE_COMPOSITION_LAYER_QUAD};
     XrCompositionLayerQuad wrist = {XR_TYPE_COMPOSITION_LAYER_QUAD};
-    XrCompositionLayerQuad wheel = {XR_TYPE_COMPOSITION_LAYER_QUAD};
-    const XrCompositionLayerBaseHeader *layers[4];
+    XrCompositionLayerQuad items[VKVR_WHEEL_MAX];
+    const XrCompositionLayerBaseHeader *layers[3 + VKVR_WHEEL_MAX];
     XrPosef pose[2];
     XrFovf fov[2];
     int e;
@@ -1320,15 +1330,34 @@ static void frame(void)
             }
         }
         if (wheel_open && wheel_drawn != -2) {
-            wheel.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
-            wheel.space = local_space;
-            wheel.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
-            wheel.subImage.swapchain = wheel_swapchain;
-            wheel.subImage.imageRect.extent.width = WHEEL_PX;
-            wheel.subImage.imageRect.extent.height = WHEEL_PX;
-            wheel.pose = wheel_pose;
-            wheel.size.width = wheel.size.height = WHEEL_SIZE_M;
-            layers[fei.layerCount++] = (const XrCompositionLayerBaseHeader *)&wheel;
+            /* each weapon floats on its own: a gentle bob, the one under the
+             * hand grows and comes towards you */
+            float t = (float)(fs.predictedDisplayTime % 100000000000LL) * 1e-9f;
+            int k, n = wheel_entries();
+            for (k = 0; k < n && fei.layerCount < max_layers &&
+                        fei.layerCount < 3 + VKVR_WHEEL_MAX; k++) {
+                XrCompositionLayerQuad *q = &items[k];
+                float x, y, big = k == wheel_sel ? 1.3f : 1.0f;
+                XrPosef off = {{0, 0, 0, 1}, {0, 0, 0}};
+                wheel_item_pos(k, n, &x, &y);
+                off.position.x = x;
+                off.position.y = y + 0.004f * sinf(t * 2.0f + k * 0.9f);
+                off.position.z = k == wheel_sel ? 0.03f : 0.0f;
+                memset(q, 0, sizeof(*q));
+                q->type = XR_TYPE_COMPOSITION_LAYER_QUAD;
+                q->layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+                q->space = local_space;
+                q->eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+                q->subImage.swapchain = wheel_swapchain;
+                q->subImage.imageRect.offset.x = (k % ATLAS_COLS) * CELL_W;
+                q->subImage.imageRect.offset.y = (k / ATLAS_COLS) * CELL_H;
+                q->subImage.imageRect.extent.width = CELL_W;
+                q->subImage.imageRect.extent.height = CELL_H;
+                q->pose = pose_mul(wheel_pose, off);
+                q->size.width = ITEM_W_M * big;
+                q->size.height = ITEM_W_M * big * CELL_H / CELL_W;
+                layers[fei.layerCount++] = (const XrCompositionLayerBaseHeader *)q;
+            }
         }
         fei.layers = layers;
     }

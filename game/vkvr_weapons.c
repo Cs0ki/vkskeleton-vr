@@ -38,7 +38,7 @@ static void *const *engine;            /* the engine's own table */
 static void *eng_copy[ENG_TABLE];      /* what client.so gets */
 static fn_initialize real_initialize;
 static fn_update_client_data real_update_client_data;
-static fn_msg real_weaponlist, real_curweapon, real_weappickup, real_inithud;
+static fn_msg real_weaponlist, real_curweapon, real_weappickup;
 
 static struct {
     char name[64];
@@ -80,6 +80,20 @@ static int msg_weaponlist(const char *name, int size, void *buf)
     return real_weaponlist ? real_weaponlist(name, size, buf) : 1;
 }
 
+/* First messages of each kind, as hex: to check Sven's layouts in the log */
+static void diag(const char *what, int size, const void *buf, int *count)
+{
+    const unsigned char *b = buf;
+    int i;
+    if (*count >= 6)
+        return;
+    (*count)++;
+    fprintf(stderr, "vkvr: msg %s (%d):", what, size);
+    for (i = 0; i < size && i < 24; i++)
+        fprintf(stderr, " %02x", b[i]);
+    fprintf(stderr, "\n");
+}
+
 static void picked(int id)
 {
     if (id > 0 && id < MAX_WEAPONS && !weap[id].picked) {
@@ -91,6 +105,8 @@ static void picked(int id)
 static int msg_curweapon(const char *name, int size, void *buf)
 {
     const unsigned char *b = buf;
+    static int n;
+    diag("CurWeapon", size, buf, &n);
     if (size >= 2 && b[0])
         picked((signed char)b[1]);
     return real_curweapon ? real_curweapon(name, size, buf) : 1;
@@ -98,18 +114,11 @@ static int msg_curweapon(const char *name, int size, void *buf)
 
 static int msg_weappickup(const char *name, int size, void *buf)
 {
+    static int n;
+    diag("WeapPickup", size, buf, &n);
     if (size >= 1)
         picked(((const unsigned char *)buf)[0]);
     return real_weappickup ? real_weappickup(name, size, buf) : 1;
-}
-
-static int msg_inithud(const char *name, int size, void *buf)
-{
-    int i;
-    for (i = 0; i < MAX_WEAPONS; i++)
-        weap[i].picked = 0;
-    changed = 1;
-    return real_inithud ? real_inithud(name, size, buf) : 1;
 }
 
 static int hook_user_msg(const char *name, fn_msg fn)
@@ -118,7 +127,6 @@ static int hook_user_msg(const char *name, fn_msg fn)
         {"WeaponList", &real_weaponlist, msg_weaponlist},
         {"CurWeapon", &real_curweapon, msg_curweapon},
         {"WeapPickup", &real_weappickup, msg_weappickup},
-        {"InitHUD", &real_inithud, msg_inithud},
     };
     unsigned i;
     for (i = 0; i < sizeof(m) / sizeof(m[0]); i++)
@@ -147,6 +155,9 @@ static int wrap_update_client_data(void *cdata, float time)
     /* client_data_t: origin[3], viewangles[3], iWeaponBits, fov */
     memcpy(&bits, (char *)cdata + 24, 4);
     if (bits != weapon_bits) {
+        static int n;
+        if (n++ < 10)
+            fprintf(stderr, "vkvr: weapon bits %08x\n", bits);
         weapon_bits = bits;
         changed = 1;
     }
@@ -160,6 +171,7 @@ void *weapons_client_symbol(const char *name, void *real)
         return (void *)wrap_initialize;
     }
     if (!strcmp(name, "HUD_UpdateClientData") && !real_update_client_data) {
+        fprintf(stderr, "vkvr: HUD_UpdateClientData hooked\n");
         real_update_client_data = (fn_update_client_data)real;
         return (void *)wrap_update_client_data;
     }
@@ -290,10 +302,18 @@ static int load_icon(const char *name, struct vkvr_icon *icon)
 
 /* ----------------------------------------------------- list and picks */
 
+/* The server's weapon bits (ids < 32) are authoritative once seen (they
+ * drop weapons on death); higher ids only have pickup / current-weapon
+ * messages.  InitHUD is not a reset: it comes after the spawn's pickups.
+ * shortcut: a dropped weapon with id >= 32 stays on the wheel until a map
+ * change; find Sven's inventory message if that matters. */
 static int owned(int id)
 {
-    return weap[id].known && (weap[id].picked ||
-                              (id < 32 && (weapon_bits >> id) & 1u));
+    if (!weap[id].known)
+        return 0;
+    if (id < 32 && weapon_bits)
+        return (weapon_bits >> id) & 1u;
+    return weap[id].picked;
 }
 
 void weapons_update(struct vkvr_shm *s)
@@ -334,7 +354,10 @@ void weapons_update(struct vkvr_shm *s)
         }
     }
     list_seq = __atomic_add_fetch(&s->wheel_seq, 1, __ATOMIC_ACQ_REL);
-    fprintf(stderr, "vkvr: weapon wheel: %d weapon(s):", n);
+    for (j = 0, i = 0; i < MAX_WEAPONS; i++)
+        j += weap[i].known;
+    fprintf(stderr, "vkvr: weapon wheel (%d known, bits %08x): %d weapon(s):", j,
+            weapon_bits, n);
     for (j = 0; j < n; j++)
         fprintf(stderr, " %s%s", weap[ids[j]].name,
                 weap[ids[j]].icon_state == 1 ? "" : "(no icon)");

@@ -18,20 +18,21 @@ milestone plan.
 > controllers: the weapon is in your right hand and you aim with it; look at
 > your left wrist like a watch for the chat, turn it over (inside of the
 > wrist) for health and armour; the rest of the HUD/menus on a panel in
-> front of you; an Alyx-style weapon wheel with your weapons' HUD icons.
+> front of you; Alyx-style weapon select: your weapons' HUD icons float in a
+> ring around your hand.
 
 | Control | Action |
 |---|---|
 | Left stick | walk (where you look) |
 | Right stick left/right | turn (snap 45°; `VKVR_SMOOTH_TURN=1` for smooth) |
 | Right stick click | recentre (forward = where you look now) |
-| Right grip (hold) | weapon wheel: move the hand to a weapon, release |
+| Right grip (hold) | weapon select: move the hand onto a weapon, release |
 | Right trigger / left trigger | attack / secondary attack |
 | A / B | jump / duck |
 | X / Y | use / reload |
 | Left grip | flashlight |
 
-The wheel lists the weapons you own (up to 12, by HUD slot) using the
+The weapon ring lists the weapons you own (up to 16, by HUD slot) using the
 game's own HUD icons, and switches to the one you pick directly. If the game
 sends no weapon list it falls back to numbered slots 1–7 (the game's
 `slotN`). `crosshair 0` hides the screen crosshair, which no longer matches
