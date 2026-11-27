@@ -99,6 +99,10 @@ static float vm_mat[16];          /* viewmodel: head eye space -> hand */
 static int select_init;
 static uint32_t select_seen;
 static int select_id; /* weapon picked on the wheel, for the next usercmd */
+/* The body's facing: the game's view yaw without what we set (below), so
+ * mouse turns and server angle changes still turn the body. */
+static float body_yaw, set_ang[3];
+static int body_init, set_valid;
 
 /* game units per metre (GoldSrc: about one unit per inch) */
 #define UNITS_PER_M 39.37f
@@ -172,6 +176,7 @@ static void disconnect(const char *why)
     pend_idx = VKVR_NONE;
     frame_pose_valid = 0;
     yaw0_set = 0;
+    set_valid = 0;
     vr_angles_valid = 0;
     room_prev_valid = 0;
     room_left[0] = room_left[1] = 0.0f;
@@ -582,6 +587,10 @@ static void view_matrix(const float *org, const float *fru, int inv, float *m)
 #define ENT_ANGLES 2900
 #define ENT_MODEL 2964       /* model_t * */
 
+#define ENG_GET_VIEWANGLES 34
+#define ENG_SET_VIEWANGLES 35
+typedef void (*fn_angles)(float *);
+
 #define ENG_PM_TRACELINE 59
 typedef void *(*fn_traceline)(float *start, float *end, int flags, int hull, int ignore);
 
@@ -745,6 +754,20 @@ void vkx_view(float *p)
         turn_latched = 0;
     }
     turn_yaw = fmodf(turn_yaw, 360.0f);
+    {
+        void *const *eng = weapons_engine();
+        float ea[3];
+        if (eng && eng[ENG_GET_VIEWANGLES]) {
+            ((fn_angles)eng[ENG_GET_VIEWANGLES])(ea);
+            if (!body_init)
+                body_yaw = ea[1], body_init = 1;
+            else if (set_valid)
+                body_yaw += ea[1] - set_ang[1]; /* turned since we set it */
+            else
+                body_yaw = ea[1];
+            p[4] = body_yaw;
+        }
+    }
     p[4] += turn_yaw;
     body_deg = p[4];
     if (!yaw0_set) {
@@ -889,6 +912,17 @@ void vkx_view(float *p)
                 wd[r] = vi[r] * laser_dir[0] + vi[4 + r] * laser_dir[1] + vi[8 + r] * laser_dir[2];
             }
             converge_aim(org0, wf, wd);
+        }
+    }
+    /* The client's own weapons predict shots (bullet holes, tracers) along
+     * the game's view angles, not the usercmd's: point those at the aim too. */
+    {
+        void *const *eng = weapons_engine();
+        set_valid = 0;
+        if (eng && eng[ENG_SET_VIEWANGLES]) {
+            memcpy(set_ang, vr_angles, sizeof(set_ang));
+            ((fn_angles)eng[ENG_SET_VIEWANGLES])(set_ang);
+            set_valid = 1;
         }
     }
 }

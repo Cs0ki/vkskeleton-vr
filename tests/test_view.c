@@ -8,6 +8,9 @@
 static char fake_ent[3000];
 static void *fake_get_viewmodel(void) { return fake_ent; }
 static void *fake_eng[ENG_TABLE];
+static float eng_ang[3];
+static void fake_get_angles(float *a) { memcpy(a, eng_ang, sizeof(eng_ang)); }
+static void fake_set_angles(float *a) { memcpy(eng_ang, a, sizeof(eng_ang)); }
 static float fake_tr[16]; /* pmtrace_t: wall at x = 200 */
 static void *fake_trace(float *st, float *end, int fl, int hull, int ign)
 {
@@ -96,6 +99,32 @@ int main(void)
         assert(fabsf(vr_angles[1] - rad2deg(atan2f(-10, 200))) < 1e-3f);
         assert(fabsf(vr_angles[0] - rad2deg(asinf(20 / sqrtf(200 * 200 + 100 + 400)))) < 1e-3f);
         assert(vr_angles[0] > 0); /* positive pitch = looking down */
+    }
+    { /* hand aims 90 deg right of the head: the game's angles follow the
+       * hand, the view stays with the head; a mouse turn turns the body */
+        static struct vkvr_shm sh;
+        float yaw_view = 0;
+        int it;
+        sh.pose_valid = 1;
+        sh.pose_q[3] = 1;
+        sh.eye_q[0][3] = sh.eye_q[1][3] = 1;
+        sh.hand_valid[1] = 1;
+        sh.hand_q[1][1] = -0.70710678f, sh.hand_q[1][3] = 0.70710678f;
+        shm = &sh;
+        yaw0_set = 0;
+        fake_eng[ENG_GET_VIEWANGLES] = (void *)fake_get_angles;
+        fake_eng[ENG_SET_VIEWANGLES] = (void *)fake_set_angles;
+        fake_eng[ENG_PM_TRACELINE] = NULL;
+        for (it = 0; it < 5; it++) {
+            float p[16] = {0, 0, 64, eng_ang[0], eng_ang[1], 0, 1, 0, 0, 0, -1, 0, 0, 0, 1, 0.011f};
+            if (it == 3)
+                eng_ang[1] += 10, p[4] += 10; /* mouse turn */
+            vkx_view(p);
+            if (it == 0)
+                yaw_view = p[4];
+            assert(fabsf(p[4] - (yaw_view + (it >= 3 ? 10 : 0))) < 1e-3f);
+            assert(fabsf(eng_ang[1] - (p[4] - 90)) < 1e-2f);
+        }
     }
     puts("view ok");
     return 0;
