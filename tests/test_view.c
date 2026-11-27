@@ -4,6 +4,9 @@
 #include "../game/vkvr_weapons.c"
 #include "../game/vkvr_hud.c"
 #include <assert.h>
+static char fake_ent[3000];
+static void *fake_get_viewmodel(void) { return fake_ent; }
+static void *fake_eng[ENG_TABLE];
 int main(void)
 {
     /* angles 20 pitch, 135 yaw, 10 roll -> AngleVectors like vkx_view */
@@ -55,6 +58,25 @@ int main(void)
         }
         assert(fabsf(pl[0] - want) < ROOM_DEADZONE + 0.5f && fabsf(pl[1]) < 0.5f);
         printf("room: player %.1f,%.1f (head %.1f)\n", pl[0], pl[1], want);
+    }
+    {
+        /* viewmodel entity: the client sets pitch = -view pitch (view.cpp) */
+        float *eo = (float *)(fake_ent + ENT_ORIGIN), *ea = (float *)(fake_ent + ENT_ANGLES);
+        float w[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+        fake_eng[ENG_GET_VIEWMODEL] = (void *)fake_get_viewmodel;
+        engine = fake_eng;
+        eo[0] = 10, eo[1] = 0, eo[2] = 5;
+        ea[0] = -a[0], ea[1] = a[1], ea[2] = a[2];
+        assert(place_viewmodel(w, fru)); /* identity: unchanged */
+        assert(fabsf(ea[0] + a[0]) < 1e-3f && fabsf(ea[1] - a[1]) < 1e-3f &&
+               fabsf(ea[2] - a[2]) < 1e-3f && fabsf(eo[0] - 10) < 1e-4f);
+        w[0] = 0, w[1] = 1, w[4] = -1, w[5] = 0; /* 90 deg about +z (up) */
+        w[12] = 1;
+        assert(place_viewmodel(w, fru));
+        assert(fabsf(ea[0] + a[0]) < 1e-3f && fabsf(fmodf(ea[1] - (a[1] + 90) + 720, 360)) < 1e-3f &&
+               fabsf(ea[2] - a[2]) < 1e-3f);
+        assert(fabsf(eo[0] - 1) < 1e-4f && fabsf(eo[1] - 10) < 1e-4f && fabsf(eo[2] - 5) < 1e-4f);
+        assert(!memcmp(fake_ent + ENT_CUR_ANGLES, ea, 12) && !memcmp(fake_ent + ENT_PREV_ORIGIN, eo, 12));
     }
     puts("view ok");
     return 0;

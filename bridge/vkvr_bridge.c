@@ -133,12 +133,12 @@ static VkDeviceMemory wheel_mem;
 static uint32_t *wheel_px;
 static int wheel_open, wheel_was_held, wheel_sel = -1, wheel_drawn = -2;
 static XrPosef wheel_pose;
-/* the weapon list as it was when the wheel opened */
+/* the weapon list the atlas was last drawn from */
 static struct vkvr_icon wheel_icons[VKVR_WHEEL_MAX > VKVR_SLOTS ? VKVR_WHEEL_MAX : VKVR_SLOTS];
-static uint32_t wheel_n, wheel_list;
+static uint32_t wheel_n, wheel_list, wheel_seq_seen;
 static int wheel_entries(void) { return wheel_n ? (int)wheel_n : VKVR_SLOTS; }
 
-/* Copy the game's weapon list (seqlock) for the wheel that opens now. */
+/* Copy the game's weapon list (seqlock) to draw the atlas from. */
 static void wheel_snapshot(void)
 {
     uint32_t seq, n;
@@ -151,6 +151,7 @@ static void wheel_snapshot(void)
     } while ((seq & 1) || seq != __atomic_load_n(&shm->wheel_seq, __ATOMIC_ACQUIRE));
     wheel_n = n;
     wheel_list = n ? seq : 0;
+    wheel_seq_seen = seq;
     if (!n) /* numbered slots */
         memset(wheel_icons, 0, sizeof(wheel_icons));
 }
@@ -458,6 +459,7 @@ static void disconnect_game(void)
         wheel_swapchain = XR_NULL_HANDLE;
     }
     wheel_open = 0;
+    wheel_drawn = -2;
     hud_shown = 0;
     for (i = 0; i < VKVR_IMAGES; i++) {
         if (frame_img[i])
@@ -1134,12 +1136,19 @@ static void wheel_update(void)
         wheel_pose.position = hand_pose[1].position;
         wheel_pose.orientation = head_pose.orientation;
         wheel_sel = -1;
-        wheel_drawn = -2;
-        wheel_snapshot();
     }
     wheel_was_held = held;
-    if (!wheel_open)
+    if (!wheel_open) {
+        /* redraw while closed, when the weapons change, so opening is free */
+        if (wheel_drawn == -2 ||
+            __atomic_load_n(&shm->wheel_seq, __ATOMIC_ACQUIRE) != wheel_seq_seen) {
+            wheel_snapshot();
+            wheel_draw();
+            image_upload(wheel_swapchain, wheel_images, ATLAS_W, ATLAS_IMG_H);
+            wheel_drawn = 0;
+        }
         return;
+    }
     if (hand_ok[1]) {
         XrPosef inv = {{-wheel_pose.orientation.x, -wheel_pose.orientation.y,
                         -wheel_pose.orientation.z, wheel_pose.orientation.w},
@@ -1158,10 +1167,6 @@ static void wheel_update(void)
             __atomic_add_fetch(&shm->select_seq, 1, __ATOMIC_RELEASE);
         }
         wheel_open = 0;
-    } else if (wheel_drawn == -2) { /* once per opening */
-        wheel_draw();
-        image_upload(wheel_swapchain, wheel_images, ATLAS_W, ATLAS_IMG_H);
-        wheel_drawn = 0;
     }
 }
 

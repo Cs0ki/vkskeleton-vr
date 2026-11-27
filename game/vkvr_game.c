@@ -569,6 +569,74 @@ static void view_matrix(const float *org, const float *fru, int inv, float *m)
     m[15] = 1.0f;
 }
 
+/* The game's viewmodel entity (cl_enginefunc_t GetViewModel; cl_entity_t
+ * offsets from svencoop_sdk common/cl_entity.h, 32-bit) */
+#define ENG_GET_VIEWMODEL 52
+#define ENT_CUR_ORIGIN 704   /* curstate.origin */
+#define ENT_CUR_ANGLES 716   /* curstate.angles */
+#define ENT_PREV_ORIGIN 2844 /* latched.prevorigin */
+#define ENT_PREV_ANGLES 2856 /* latched.prevangles */
+#define ENT_ORIGIN 2888
+#define ENT_ANGLES 2900
+
+/* mathlib AngleMatrix columns: forward, left, up (degrees) */
+static void angle_axes(float pitch, float yaw, float roll, float ax[3][3])
+{
+    float sp = sinf(pitch * (float)M_PI / 180), cp = cosf(pitch * (float)M_PI / 180);
+    float sy = sinf(yaw * (float)M_PI / 180), cy = cosf(yaw * (float)M_PI / 180);
+    float sr = sinf(roll * (float)M_PI / 180), cr = cosf(roll * (float)M_PI / 180);
+    float f[3] = {cp * cy, cp * sy, -sp};
+    float l[3] = {sr * sp * cy - cr * sy, sr * sp * sy + cr * cy, sr * cp};
+    float u[3] = {cr * sp * cy + sr * sy, cr * sp * sy - sr * cy, cr * cp};
+    memcpy(ax[0], f, sizeof(f));
+    memcpy(ax[1], l, sizeof(l));
+    memcpy(ax[2], u, sizeof(u));
+}
+
+/* Move the game's viewmodel entity by world transform w = Vh^-1 * vm * Vh,
+ * so the engine draws it at the hand and muzzle flashes, shells and other
+ * effects at its attachments follow. 0 if the entity isn't reachable. */
+static int place_viewmodel(const float *w, const float *fru0)
+{
+    static int psign; /* studio pitch vs view pitch, found on first use */
+    void *const *eng = weapons_engine();
+    char *ent;
+    float *o, *a, ax[3][3], n[3][3], no[3], vp;
+    int k, r;
+
+    if (!eng || !eng[ENG_GET_VIEWMODEL] ||
+        !(ent = ((void *(*)(void))eng[ENG_GET_VIEWMODEL])()))
+        return 0;
+    o = (float *)(ent + ENT_ORIGIN);
+    a = (float *)(ent + ENT_ANGLES);
+    if (!psign) { /* the client aims the gun along its view: pick the sign that agrees */
+        float dm, dp;
+        angle_axes(-a[0], a[1], a[2], ax);
+        dm = ax[0][0] * fru0[0] + ax[0][1] * fru0[1] + ax[0][2] * fru0[2];
+        angle_axes(a[0], a[1], a[2], ax);
+        dp = ax[0][0] * fru0[0] + ax[0][1] * fru0[1] + ax[0][2] * fru0[2];
+        psign = dm >= dp ? -1 : 1;
+        fprintf(stderr, "vkvr: viewmodel entity moved to the hand (pitch sign %d, dot %.2f/%.2f)\n",
+                psign, dm, dp);
+    }
+    angle_axes(psign * a[0], a[1], a[2], ax);
+    for (k = 0; k < 3; k++)
+        for (r = 0; r < 3; r++)
+            n[k][r] = w[r] * ax[k][0] + w[4 + r] * ax[k][1] + w[8 + r] * ax[k][2];
+    for (r = 0; r < 3; r++)
+        no[r] = w[r] * o[0] + w[4 + r] * o[1] + w[8 + r] * o[2] + w[12 + r];
+    vp = rad2deg(asinf(fmaxf(-1.0f, fminf(1.0f, -n[0][2]))));
+    a[0] = psign * vp;
+    a[1] = rad2deg(atan2f(n[0][1], n[0][0]));
+    a[2] = rad2deg(atan2f(n[1][2], n[2][2]));
+    memcpy(o, no, sizeof(no));
+    memcpy(ent + ENT_CUR_ORIGIN, o, 12);
+    memcpy(ent + ENT_PREV_ORIGIN, o, 12);
+    memcpy(ent + ENT_CUR_ANGLES, a, 12);
+    memcpy(ent + ENT_PREV_ANGLES, a, 12);
+    return 1;
+}
+
 int vkx_laser(float from[3], float dir[3])
 {
     if (!laser_valid)
@@ -773,8 +841,13 @@ void vkx_view(float *p)
             view_matrix(p, p + 6, 1, vhi);
             mul4(vc, vhi, dm);
             mul4(vm_mat, dm, vm_mat);
+            /* same move as a world transform, applied to the entity itself;
+             * the renderer only moves the polygons if that isn't possible */
+            view_matrix(p, p + 6, 0, vc);
+            mul4(vm_mat, vc, dm);
+            mul4(vhi, dm, dm);
+            vm_valid = !place_viewmodel(dm, fru0);
         }
-        vm_valid = 1;
         laser_valid = 1;
     }
 }
