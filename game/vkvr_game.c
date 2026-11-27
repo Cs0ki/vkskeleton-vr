@@ -12,9 +12,12 @@
  *    images, copy the eyes and HUD into a free one and publish it once its
  *    fence has signalled;
  *  - create move (game thread): controller sticks/buttons -> usercmd, aim
- *    with the head; right stick turns (snap 45°, VKVR_SMOOTH_TURN=1 smooth).
+ *    with the right controller; right stick turns (snap 45°, or smooth);
+ *  - viewmodel: the first-person weapon is drawn at the right controller;
+ *  - weapon wheel picks (made in the bridge) -> "slotN" console commands,
+ *    with hud_fastswitch on while connected (restored afterwards).
  *
- * Milestone 4.  Protocol: ../common/vkvr_proto.h
+ * Milestone 5.  Protocol: ../common/vkvr_proto.h
  */
 #define _GNU_SOURCE
 #include "vkx.h"
@@ -74,7 +77,19 @@ static uint32_t ctl_buttons, ctl_prev_buttons;
 static float turn_yaw;            /* stick turning, degrees, added to body */
 static int turn_latched;
 static int vr_angles_valid;
-static float vr_angles[3];        /* view angles incl. head: aim direction */
+static float vr_angles[3];        /* aim angles: right hand, else head */
+static int vm_valid;
+static float vm_mat[16];          /* viewmodel: head eye space -> hand */
+
+/* engine (client.so Initialize): cl_enginefunc_t, HL SDK cdll_int.h */
+static void *const *engine;
+#define ENG_GET_CVAR_FLOAT 15
+#define ENG_CLIENT_CMD 20
+typedef float (*fn_get_cvar_float)(const char *);
+typedef int (*fn_client_cmd)(const char *);
+static int fastswitch_set, fastswitch_restore, select_init;
+static float fastswitch_old;
+static uint32_t select_seen;
 
 /* game units per metre (GoldSrc: about one unit per inch) */
 #define UNITS_PER_M 39.37f
@@ -149,6 +164,11 @@ static void disconnect(const char *why)
     frame_pose_valid = 0;
     yaw0_set = 0;
     vr_angles_valid = 0;
+    vm_valid = 0;
+    if (fastswitch_set)
+        fastswitch_restore = 1; /* done on the game thread (vkx_view) */
+    fastswitch_set = 0;
+    select_init = 0;
     retiring = 1;
     retire_at = frame_no + 4; /* > FRAMES_IN_FLIGHT */
     next_attempt = now_s() + 2.0;
@@ -464,14 +484,65 @@ int vkx_eyes(VkExtent2D *eye_extent, vkx_eye_t eyes[2])
 
 static float rad2deg(float r) { return r * (180.0f / (float)M_PI); }
 
+/* Yaw (about +Y), pitch (about +X), roll (about -Z) of an OpenXR rotation. */
+static void quat_angles(const float *q, float *yaw, float *pitch, float *roll)
+{
+    *yaw = atan2f(2.0f * (q[3] * q[1] + q[0] * q[2]),
+                  1.0f - 2.0f * (q[0] * q[0] + q[1] * q[1]));
+    *pitch = asinf(fmaxf(-1.0f, fminf(1.0f, 2.0f * (q[3] * q[0] - q[1] * q[2]))));
+    *roll = atan2f(2.0f * (q[3] * q[2] + q[0] * q[1]),
+                   1.0f - 2.0f * (q[0] * q[0] + q[2] * q[2]));
+}
+
+/* r = conj(a) * b ; v' = conj(a) rotates v */
+static void quat_rel(const float *a, const float *b, float *r)
+{
+    float x = -a[0], y = -a[1], z = -a[2], w = a[3];
+    r[0] = w * b[0] + x * b[3] + y * b[2] - z * b[1];
+    r[1] = w * b[1] - x * b[2] + y * b[3] + z * b[0];
+    r[2] = w * b[2] + x * b[1] - y * b[0] + z * b[3];
+    r[3] = w * b[3] - x * b[0] - y * b[1] - z * b[2];
+}
+
+static void quat_matrix(const float *q, float m[3][3]) /* row-major */
+{
+    float x = q[0], y = q[1], z = q[2], w = q[3];
+    m[0][0] = 1 - 2 * (y * y + z * z); m[0][1] = 2 * (x * y - w * z); m[0][2] = 2 * (x * z + w * y);
+    m[1][0] = 2 * (x * y + w * z); m[1][1] = 1 - 2 * (x * x + z * z); m[1][2] = 2 * (y * z - w * x);
+    m[2][0] = 2 * (x * z - w * y); m[2][1] = 2 * (y * z + w * x); m[2][2] = 1 - 2 * (x * x + y * y);
+}
+
+void vkx_engine_funcs(void *funcs) { engine = funcs; }
+
+static void client_cmd(const char *c)
+{
+    if (engine && engine[ENG_CLIENT_CMD])
+        ((fn_client_cmd)engine[ENG_CLIENT_CMD])(c);
+}
+
+int vkx_viewmodel(float m[16])
+{
+    if (!vm_valid)
+        return 0;
+    memcpy(m, vm_mat, sizeof(vm_mat));
+    return 1;
+}
+
 void vkx_view(float *p)
 {
     struct vkvr_shm *s = shm;
     float q[4], pos[3], eq[2][4], ep[2][3], tan[2][4], mv[2], tn[2];
-    uint32_t buttons;
+    float hq[2][4], hp[2][3], vmo[3], body_deg;
+    uint32_t buttons, hv[2];
     float yaw, pitch, roll, sy, cy, sp, cp, sr, cr, body, dx, dy, dz, fwd, right;
     uint32_t seq;
 
+    if (fastswitch_restore && engine) {
+        char c[48];
+        snprintf(c, sizeof(c), "hud_fastswitch %g", (double)fastswitch_old);
+        client_cmd(c);
+        fastswitch_restore = 0;
+    }
     if (!s || !s->pose_valid)
         return;
     do {
@@ -484,14 +555,34 @@ void vkx_view(float *p)
         memcpy(mv, s->move, sizeof(mv));
         memcpy(tn, s->turn, sizeof(tn));
         buttons = s->buttons;
+        memcpy(hq, s->hand_q, sizeof(hq));
+        memcpy(hp, s->hand_p, sizeof(hp));
+        memcpy(hv, s->hand_valid, sizeof(hv));
+        memcpy(vmo, s->vm_offset, sizeof(vmo));
     } while ((seq & 1) || seq != __atomic_load_n(&s->pose_seq, __ATOMIC_ACQUIRE));
 
+    /* weapon wheel picks and hud_fastswitch (so "slotN" switches at once) */
+    if (engine && !fastswitch_set) {
+        fastswitch_old = engine[ENG_GET_CVAR_FLOAT]
+            ? ((fn_get_cvar_float)engine[ENG_GET_CVAR_FLOAT])("hud_fastswitch") : 0.0f;
+        client_cmd("hud_fastswitch 1");
+        fastswitch_set = 1;
+    }
+    seq = __atomic_load_n(&s->select_seq, __ATOMIC_ACQUIRE);
+    if (!select_init) {
+        select_seen = seq;
+        select_init = 1;
+    } else if (seq != select_seen) {
+        char c[16];
+        select_seen = seq;
+        if (s->select_slot >= 1 && s->select_slot <= VKVR_SLOTS) {
+            snprintf(c, sizeof(c), "slot%u", s->select_slot);
+            client_cmd(c);
+        }
+    }
+
     /* OpenXR LOCAL space: -Z forward, +Y up, +X right (x,y,z,w quaternion) */
-    yaw = atan2f(2.0f * (q[3] * q[1] + q[0] * q[2]),
-                 1.0f - 2.0f * (q[0] * q[0] + q[1] * q[1]));
-    pitch = asinf(fmaxf(-1.0f, fminf(1.0f, 2.0f * (q[3] * q[0] - q[1] * q[2]))));
-    roll = atan2f(2.0f * (q[3] * q[2] + q[0] * q[1]),
-                  1.0f - 2.0f * (q[0] * q[0] + q[2] * q[2]));
+    quat_angles(q, &yaw, &pitch, &roll);
     if ((buttons & VKVR_BTN_RECENTER) && !(ctl_buttons & VKVR_BTN_RECENTER))
         yaw0_set = 0; /* where the head is now becomes the body's forward */
     memcpy(ctl_move, mv, sizeof(ctl_move));
@@ -508,6 +599,7 @@ void vkx_view(float *p)
     }
     turn_yaw = fmodf(turn_yaw, 360.0f);
     p[4] += turn_yaw;
+    body_deg = p[4];
     if (!yaw0_set) {
         yaw0 = yaw; /* the first pose faces where the player faces */
         memcpy(pos0, pos, sizeof(pos0));
@@ -556,6 +648,39 @@ void vkx_view(float *p)
     frame_pose_valid = 1;
     memcpy(vr_angles, p + 3, sizeof(vr_angles));
     vr_angles_valid = 1;
+
+    /* right hand: aim direction and viewmodel placement */
+    vm_valid = 0;
+    if (hv[1]) {
+        float hy, hpi, hr, rq[4], d[3], rp[3], m[3][3], k[3];
+        int r, c;
+
+        quat_angles(hq[1], &hy, &hpi, &hr);
+        vr_angles[0] = -rad2deg(hpi);
+        vr_angles[1] = body_deg + rad2deg(hy - yaw0);
+        vr_angles[2] = -rad2deg(hr);
+        /* hand relative to the head, in the head's eye space (game units) */
+        quat_rel(q, hq[1], rq);
+        quat_matrix(q, m);
+        for (r = 0; r < 3; r++)
+            d[r] = hp[1][r] - pos[r];
+        for (r = 0; r < 3; r++) /* R(q)^T d */
+            rp[r] = (m[0][r] * d[0] + m[1][r] * d[1] + m[2][r] * d[2]) * UNITS_PER_M;
+        quat_matrix(rq, m);
+        /* vm = [R | rp] * translate(-vm_offset): the weapon's grip, which
+         * sits at vm_offset in the game's eye space, goes to the hand */
+        memset(vm_mat, 0, sizeof(vm_mat));
+        for (r = 0; r < 3; r++) {
+            k[r] = rp[r];
+            for (c = 0; c < 3; c++) {
+                vm_mat[c * 4 + r] = m[r][c];
+                k[r] -= m[r][c] * vmo[c];
+            }
+            vm_mat[12 + r] = k[r];
+        }
+        vm_mat[15] = 1.0f;
+        vm_valid = 1;
+    }
 }
 
 /* HL SDK usercmd_t offsets and IN_* button bits */

@@ -97,7 +97,29 @@ static int hud_shown;              /* the frame being shown has a HUD */
 
 /* controller actions */
 static XrActionSet action_set;
-static XrAction act_move, act_turn;
+static XrAction act_move, act_turn, act_aim[2];
+static XrSpace aim_space[2];
+static uint32_t cur_buttons;
+static XrPosef head_pose, hand_pose[2];   /* LOCAL, at the display time */
+static int head_ok, hand_ok[2];
+
+/* wrist HUD: the HUD's bottom-left corner (health, armour) on the left hand */
+#define WRIST_W_FRAC 0.42f
+#define WRIST_H_FRAC 0.14f
+static XrSwapchain wrist_swapchain = XR_NULL_HANDLE;
+static uint32_t wrist_count, wrist_w, wrist_h;
+static XrSwapchainImageVulkan2KHR wrist_images[MAX_IMAGES];
+
+/* weapon wheel */
+#define WHEEL_PX 256
+static XrSwapchain wheel_swapchain = XR_NULL_HANDLE;
+static uint32_t wheel_count;
+static XrSwapchainImageVulkan2KHR wheel_images[MAX_IMAGES];
+static VkBuffer wheel_buf;
+static VkDeviceMemory wheel_mem;
+static uint32_t *wheel_px;
+static int wheel_open, wheel_was_held, wheel_sel = -1, wheel_drawn = -2;
+static XrPosef wheel_pose;
 static struct { const char *name, *path; uint32_t bit; XrAction a; } btn[] = {
     {"attack", "/user/hand/right/input/trigger/value", VKVR_BTN_ATTACK, 0},
     {"attack2", "/user/hand/left/input/trigger/value", VKVR_BTN_ATTACK2, 0},
@@ -107,6 +129,7 @@ static struct { const char *name, *path; uint32_t bit; XrAction a; } btn[] = {
     {"reload", "/user/hand/left/input/y/click", VKVR_BTN_RELOAD, 0},
     {"flashlight", "/user/hand/left/input/squeeze/value", VKVR_BTN_FLASHLIGHT, 0},
     {"recenter", "/user/hand/right/input/thumbstick/click", VKVR_BTN_RECENTER, 0},
+    {"weapon_wheel", "/user/hand/right/input/squeeze/value", VKVR_BTN_WHEEL, 0},
 };
 #define NBTN (sizeof(btn) / sizeof(btn[0]))
 static VkImage frame_img[VKVR_IMAGES];
@@ -257,7 +280,7 @@ static void create_actions(void)
     XrActionSetCreateInfo asci = {XR_TYPE_ACTION_SET_CREATE_INFO};
     XrInteractionProfileSuggestedBinding sb = {
         XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
-    XrActionSuggestedBinding b[2 + NBTN];
+    XrActionSuggestedBinding b[4 + NBTN];
     XrSessionActionSetsAttachInfo ai = {XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
     uint32_t i;
 
@@ -275,13 +298,25 @@ static void create_actions(void)
         b[2 + i].action = btn[i].a;
         b[2 + i].binding = path(btn[i].path);
     }
+    act_aim[0] = make_action("left_aim", XR_ACTION_TYPE_POSE_INPUT);
+    act_aim[1] = make_action("right_aim", XR_ACTION_TYPE_POSE_INPUT);
+    b[2 + NBTN].action = act_aim[0];
+    b[2 + NBTN].binding = path("/user/hand/left/input/aim/pose");
+    b[3 + NBTN].action = act_aim[1];
+    b[3 + NBTN].binding = path("/user/hand/right/input/aim/pose");
     sb.interactionProfile = path("/interaction_profiles/oculus/touch_controller");
-    sb.countSuggestedBindings = 2 + NBTN;
+    sb.countSuggestedBindings = 4 + NBTN;
     sb.suggestedBindings = b;
     XR_CHECK(xrSuggestInteractionProfileBindings(instance, &sb));
     ai.countActionSets = 1;
     ai.actionSets = &action_set;
     XR_CHECK(xrAttachSessionActionSets(session, &ai));
+    for (i = 0; i < 2; i++) {
+        XrActionSpaceCreateInfo sci = {XR_TYPE_ACTION_SPACE_CREATE_INFO};
+        sci.action = act_aim[i];
+        sci.poseInActionSpace.orientation.w = 1.0f;
+        XR_CHECK(xrCreateActionSpace(session, &sci, &aim_space[i]));
+    }
 }
 
 /* Per-eye render size: the runtime's recommendation, scaled. */
@@ -377,6 +412,15 @@ static void disconnect_game(void)
         xrDestroySwapchain(hud_swapchain);
         hud_swapchain = XR_NULL_HANDLE;
     }
+    if (wrist_swapchain != XR_NULL_HANDLE) {
+        xrDestroySwapchain(wrist_swapchain);
+        wrist_swapchain = XR_NULL_HANDLE;
+    }
+    if (wheel_swapchain != XR_NULL_HANDLE) {
+        xrDestroySwapchain(wheel_swapchain);
+        wheel_swapchain = XR_NULL_HANDLE;
+    }
+    wheel_open = 0;
     hud_shown = 0;
     for (i = 0; i < VKVR_IMAGES; i++) {
         if (frame_img[i])
@@ -440,6 +484,21 @@ static int create_game_swapchain(void)
         hud_images[i].type = XR_TYPE_SWAPCHAIN_IMAGE_VULKAN2_KHR;
     XR_CHECK(xrEnumerateSwapchainImages(hud_swapchain, MAX_IMAGES, &hud_count,
                                         (XrSwapchainImageBaseHeader *)hud_images));
+    wrist_w = (uint32_t)(hud_w * WRIST_W_FRAC);
+    wrist_h = (uint32_t)(hud_h * WRIST_H_FRAC);
+    sci.width = wrist_w;
+    sci.height = wrist_h;
+    XR_CHECK(xrCreateSwapchain(session, &sci, &wrist_swapchain));
+    for (i = 0; i < MAX_IMAGES; i++)
+        wrist_images[i].type = XR_TYPE_SWAPCHAIN_IMAGE_VULKAN2_KHR;
+    XR_CHECK(xrEnumerateSwapchainImages(wrist_swapchain, MAX_IMAGES, &wrist_count,
+                                        (XrSwapchainImageBaseHeader *)wrist_images));
+    sci.width = sci.height = WHEEL_PX;
+    XR_CHECK(xrCreateSwapchain(session, &sci, &wheel_swapchain));
+    for (i = 0; i < MAX_IMAGES; i++)
+        wheel_images[i].type = XR_TYPE_SWAPCHAIN_IMAGE_VULKAN2_KHR;
+    XR_CHECK(xrEnumerateSwapchainImages(wheel_swapchain, MAX_IMAGES, &wheel_count,
+                                        (XrSwapchainImageBaseHeader *)wheel_images));
     return 1;
 }
 
@@ -468,6 +527,12 @@ static int send_setup(void)
     shm->version = VKVR_VERSION;
     shm->in_use = VKVR_NONE;
     shm->smooth_turn = getenv("VKVR_SMOOTH_TURN") && *getenv("VKVR_SMOOTH_TURN") == '1';
+    shm->vm_offset[0] = 4.0f; /* right, up, back (GL eye space), game units */
+    shm->vm_offset[1] = -6.0f;
+    shm->vm_offset[2] = -10.0f;
+    if (getenv("VKVR_VM_OFFSET"))
+        sscanf(getenv("VKVR_VM_OFFSET"), "%f,%f,%f", &shm->vm_offset[0],
+               &shm->vm_offset[1], &shm->vm_offset[2]);
     shm->latest = VKVR_NONE;
     fds[0] = shm_fd;
 
@@ -639,7 +704,26 @@ static void write_pose(XrTime time)
         memcpy(shm->move, mv, sizeof(mv));
         memcpy(shm->turn, tn, sizeof(tn));
         shm->buttons = buttons;
+        cur_buttons = buttons;
+        for (i = 0; i < 2; i++) {
+            XrSpaceLocation hl = {XR_TYPE_SPACE_LOCATION};
+            hand_ok[i] = XR_SUCCEEDED(xrLocateSpace(aim_space[i], local_space, time, &hl)) &&
+                         (hl.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) &&
+                         (hl.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT);
+            if (hand_ok[i])
+                hand_pose[i] = hl.pose;
+            shm->hand_valid[i] = (uint32_t)hand_ok[i];
+            shm->hand_q[i][0] = hl.pose.orientation.x;
+            shm->hand_q[i][1] = hl.pose.orientation.y;
+            shm->hand_q[i][2] = hl.pose.orientation.z;
+            shm->hand_q[i][3] = hl.pose.orientation.w;
+            shm->hand_p[i][0] = hl.pose.position.x;
+            shm->hand_p[i][1] = hl.pose.position.y;
+            shm->hand_p[i][2] = hl.pose.position.z;
+        }
     }
+    head_pose = loc.pose;
+    head_ok = 1;
     for (e = 0; e < 2; e++) {
         shm->eye_q[e][0] = v[e].pose.orientation.x;
         shm->eye_q[e][1] = v[e].pose.orientation.y;
@@ -695,7 +779,7 @@ static int copy_latest_frame(XrPosef pose[2], XrFovf fov[2])
     VkImageCopy region = {0};
     uint32_t latest, seq, idx;
     float q[4], p[3], eq[2][4], ep[2][3], tan[2][4];
-    uint32_t has_hud = 0, hidx = 0;
+    uint32_t has_hud = 0, hidx = 0, widx = 0;
     int e;
 
     if (!shm || swapchain == XR_NULL_HANDLE)
@@ -723,6 +807,8 @@ static int copy_latest_frame(XrPosef pose[2], XrFovf fov[2])
     if (has_hud) {
         XR_CHECK(xrAcquireSwapchainImage(hud_swapchain, &ai, &hidx));
         XR_CHECK(xrWaitSwapchainImage(hud_swapchain, &wi));
+        XR_CHECK(xrAcquireSwapchainImage(wrist_swapchain, &ai, &widx));
+        XR_CHECK(xrWaitSwapchainImage(wrist_swapchain, &wi));
     }
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     VK_CHECK(vkResetCommandBuffer(cmd, 0));
@@ -755,12 +841,49 @@ static int copy_latest_frame(XrPosef pose[2], XrFovf fov[2])
                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_QUEUE_FAMILY_IGNORED,
                 VK_QUEUE_FAMILY_IGNORED, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
                 VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-        region.srcOffset.y = (int32_t)eye_h;
-        region.extent.width = hud_w;
-        region.extent.height = hud_h;
-        vkCmdCopyImage(cmd, frame_img[latest], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                       hud_images[hidx].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                       1, &region);
+        {
+            /* panel = HUD minus the bottom-left corner, which goes to the
+             * wrist: clear, then copy the rest as two rectangles */
+            VkClearColorValue zero = {{0, 0, 0, 0}};
+            VkImageSubresourceRange rng = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            VkImageCopy rg[2];
+            uint32_t y0 = hud_h - wrist_h;
+            vkCmdClearColorImage(cmd, hud_images[hidx].image,
+                                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &rng);
+            barrier(hud_images[hidx].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_QUEUE_FAMILY_IGNORED,
+                    VK_QUEUE_FAMILY_IGNORED, VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT);
+            rg[0] = rg[1] = region;
+            rg[0].srcOffset.y = (int32_t)eye_h;
+            rg[0].extent.width = hud_w;
+            rg[0].extent.height = y0;
+            rg[1].srcOffset.x = rg[1].dstOffset.x = (int32_t)wrist_w;
+            rg[1].srcOffset.y = (int32_t)(eye_h + y0);
+            rg[1].dstOffset.y = (int32_t)y0;
+            rg[1].extent.width = hud_w - wrist_w;
+            rg[1].extent.height = wrist_h;
+            vkCmdCopyImage(cmd, frame_img[latest], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           hud_images[hidx].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                           2, rg);
+            barrier(wrist_images[widx].image, VK_IMAGE_LAYOUT_UNDEFINED,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_QUEUE_FAMILY_IGNORED,
+                    VK_QUEUE_FAMILY_IGNORED, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+            rg[0] = region;
+            rg[0].srcOffset.y = (int32_t)(eye_h + y0);
+            rg[0].extent.width = wrist_w;
+            rg[0].extent.height = wrist_h;
+            vkCmdCopyImage(cmd, frame_img[latest], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           wrist_images[widx].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                           1, rg);
+            barrier(wrist_images[widx].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_QUEUE_FAMILY_IGNORED,
+                    VK_QUEUE_FAMILY_IGNORED, VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK_ACCESS_COLOR_ATTACHMENT_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+        }
         barrier(hud_images[hidx].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                 VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_QUEUE_FAMILY_IGNORED,
                 VK_QUEUE_FAMILY_IGNORED, VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -775,8 +898,10 @@ static int copy_latest_frame(XrPosef pose[2], XrFovf fov[2])
     VK_CHECK(vkWaitForFences(vk_device, 1, &fence, VK_TRUE, UINT64_MAX));
     __atomic_store_n(&shm->in_use, VKVR_NONE, __ATOMIC_RELEASE);
     XR_CHECK(xrReleaseSwapchainImage(swapchain, &ri));
-    if (has_hud)
+    if (has_hud) {
         XR_CHECK(xrReleaseSwapchainImage(hud_swapchain, &ri));
+        XR_CHECK(xrReleaseSwapchainImage(wrist_swapchain, &ri));
+    }
     hud_shown = (int)has_hud;
 
     /* eye pose = head pose * eye pose relative to the head */
@@ -804,6 +929,179 @@ static int copy_latest_frame(XrPosef pose[2], XrFovf fov[2])
     }
     have_frame = 1;
     return 1;
+}
+
+/* ------------------------------------------- hands: wrist HUD, wheel */
+
+static XrPosef pose_mul(XrPosef a, XrPosef b)
+{
+    const XrQuaternionf q = a.orientation, c = b.orientation;
+    const XrVector3f v = b.position;
+    float t[3];
+    XrPosef r;
+    r.orientation.x = q.w*c.x + q.x*c.w + q.y*c.z - q.z*c.y;
+    r.orientation.y = q.w*c.y - q.x*c.z + q.y*c.w + q.z*c.x;
+    r.orientation.z = q.w*c.z + q.x*c.y - q.y*c.x + q.z*c.w;
+    r.orientation.w = q.w*c.w - q.x*c.x - q.y*c.y - q.z*c.z;
+    t[0] = 2.0f * (q.y*v.z - q.z*v.y);
+    t[1] = 2.0f * (q.z*v.x - q.x*v.z);
+    t[2] = 2.0f * (q.x*v.y - q.y*v.x);
+    r.position.x = a.position.x + v.x + q.w*t[0] + (q.y*t[2] - q.z*t[1]);
+    r.position.y = a.position.y + v.y + q.w*t[1] + (q.z*t[0] - q.x*t[2]);
+    r.position.z = a.position.z + v.z + q.w*t[2] + (q.x*t[1] - q.y*t[0]);
+    return r;
+}
+
+/* Wheel sector (0 = slot 1 at the top, clockwise) of a point x right, y up. */
+static int wheel_sector(float x, float y)
+{
+    float a = atan2f(x, y);
+    if (a < 0)
+        a += 2.0f * (float)M_PI;
+    return (int)(a / (2.0f * (float)M_PI / VKVR_SLOTS) + 0.5f) % VKVR_SLOTS;
+}
+
+/* 3x5 digits 1..7, rows top-down, 3 bits each (MSB left) */
+static const uint8_t digit_font[VKVR_SLOTS][5] = {
+    {2, 6, 2, 2, 7}, {7, 1, 7, 4, 7}, {7, 1, 7, 1, 7}, {5, 5, 7, 1, 1},
+    {7, 4, 7, 1, 7}, {7, 4, 7, 5, 7}, {7, 1, 1, 1, 1}};
+
+/* Draw the wheel (premultiplied RGBA) with sector `sel` highlighted. */
+static void wheel_draw(int sel)
+{
+    int x, y, k;
+
+    for (y = 0; y < WHEEL_PX; y++)
+        for (x = 0; x < WHEEL_PX; x++) {
+            float dx = x - WHEEL_PX / 2 + 0.5f, dy = WHEEL_PX / 2 - y - 0.5f;
+            float r = sqrtf(dx * dx + dy * dy) / (WHEEL_PX / 2);
+            uint32_t c = 0;
+            if (r > 0.35f && r < 0.97f) {
+                int s = wheel_sector(dx, dy);
+                c = s == sel ? 0xe61e8ce6u  /* orange, a 0.9 */
+                             : 0xb3191919u; /* dark grey, a 0.7 */
+            }
+            wheel_px[y * WHEEL_PX + x] = c; /* bytes R,G,B,A little-endian */
+        }
+    for (k = 0; k < VKVR_SLOTS; k++) {
+        float a = k * 2.0f * (float)M_PI / VKVR_SLOTS;
+        int cx = WHEEL_PX / 2 + (int)(sinf(a) * WHEEL_PX * 0.33f);
+        int cy = WHEEL_PX / 2 - (int)(cosf(a) * WHEEL_PX * 0.33f);
+        const int sc = 6;
+        for (y = 0; y < 5 * sc; y++)
+            for (x = 0; x < 3 * sc; x++)
+                if (digit_font[k][y / sc] & (4 >> (x / sc)))
+                    wheel_px[(cy - 15 + y) * WHEEL_PX + cx - 9 + x] = 0xffffffffu;
+    }
+}
+
+static void submit_and_wait(void)
+{
+    VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    VK_CHECK(vkEndCommandBuffer(cmd));
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &cmd;
+    VK_CHECK(vkResetFences(vk_device, 1, &fence));
+    VK_CHECK(vkQueueSubmit(vk_queue, 1, &si, fence));
+    VK_CHECK(vkWaitForFences(vk_device, 1, &fence, VK_TRUE, UINT64_MAX));
+}
+
+static void wheel_upload(void)
+{
+    XrSwapchainImageAcquireInfo ai = {XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+    XrSwapchainImageWaitInfo wi = {XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+    XrSwapchainImageReleaseInfo ri = {XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+    VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    VkBufferImageCopy bic = {0};
+    uint32_t idx;
+
+    XR_CHECK(xrAcquireSwapchainImage(wheel_swapchain, &ai, &idx));
+    wi.timeout = XR_INFINITE_DURATION;
+    XR_CHECK(xrWaitSwapchainImage(wheel_swapchain, &wi));
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    VK_CHECK(vkResetCommandBuffer(cmd, 0));
+    VK_CHECK(vkBeginCommandBuffer(cmd, &bi));
+    barrier(wheel_images[idx].image, VK_IMAGE_LAYOUT_UNDEFINED,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_QUEUE_FAMILY_IGNORED,
+            VK_QUEUE_FAMILY_IGNORED, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    bic.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    bic.imageSubresource.layerCount = 1;
+    bic.imageExtent.width = WHEEL_PX;
+    bic.imageExtent.height = WHEEL_PX;
+    bic.imageExtent.depth = 1;
+    vkCmdCopyBufferToImage(cmd, wheel_buf, wheel_images[idx].image,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
+    barrier(wheel_images[idx].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_QUEUE_FAMILY_IGNORED,
+            VK_QUEUE_FAMILY_IGNORED, VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_ACCESS_COLOR_ATTACHMENT_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+    submit_and_wait();
+    XR_CHECK(xrReleaseSwapchainImage(wheel_swapchain, &ri));
+}
+
+/* Alyx-style weapon wheel: hold the right grip, the wheel appears at the
+ * hand facing you; move the hand towards a number, release to pick it. */
+static void wheel_update(void)
+{
+    int held = (cur_buttons & VKVR_BTN_WHEEL) != 0;
+
+    if (!shm || wheel_swapchain == XR_NULL_HANDLE) {
+        wheel_open = 0;
+        return;
+    }
+    if (held && !wheel_open && !wheel_was_held && hand_ok[1] && head_ok) {
+        wheel_open = 1;
+        wheel_pose.position = hand_pose[1].position;
+        wheel_pose.orientation = head_pose.orientation;
+        wheel_sel = -1;
+        wheel_drawn = -2;
+    }
+    wheel_was_held = held;
+    if (!wheel_open)
+        return;
+    if (hand_ok[1]) {
+        XrPosef inv = {{-wheel_pose.orientation.x, -wheel_pose.orientation.y,
+                        -wheel_pose.orientation.z, wheel_pose.orientation.w},
+                       {0, 0, 0}};
+        XrPosef d = {{0, 0, 0, 1},
+                     {hand_pose[1].position.x - wheel_pose.position.x,
+                      hand_pose[1].position.y - wheel_pose.position.y,
+                      hand_pose[1].position.z - wheel_pose.position.z}};
+        XrVector3f l = pose_mul(inv, d).position; /* in the wheel's frame */
+        wheel_sel = sqrtf(l.x * l.x + l.y * l.y) > 0.04f ? wheel_sector(l.x, l.y) : -1;
+    }
+    if (!held) {
+        if (wheel_sel >= 0) {
+            shm->select_slot = (uint32_t)wheel_sel + 1;
+            __atomic_add_fetch(&shm->select_seq, 1, __ATOMIC_RELEASE);
+        }
+        wheel_open = 0;
+    } else if (wheel_sel != wheel_drawn) {
+        wheel_draw(wheel_sel);
+        wheel_upload();
+        wheel_drawn = wheel_sel;
+    }
+}
+
+static void create_wheel_buffer(void)
+{
+    VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    VkMemoryRequirements mr;
+    VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+
+    bci.size = WHEEL_PX * WHEEL_PX * 4;
+    bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    VK_CHECK(vkCreateBuffer(vk_device, &bci, NULL, &wheel_buf));
+    vkGetBufferMemoryRequirements(vk_device, wheel_buf, &mr);
+    mai.allocationSize = mr.size;
+    mai.memoryTypeIndex = find_memory(mr.memoryTypeBits,
+                                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    VK_CHECK(vkAllocateMemory(vk_device, &mai, NULL, &wheel_mem));
+    VK_CHECK(vkBindBufferMemory(vk_device, wheel_buf, wheel_mem, 0));
+    VK_CHECK(vkMapMemory(vk_device, wheel_mem, 0, VK_WHOLE_SIZE, 0, (void **)&wheel_px));
 }
 
 /* ----------------------------------------------------------- main loop */
@@ -851,7 +1149,9 @@ static void frame(void)
         {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
     XrCompositionLayerProjection layer = {XR_TYPE_COMPOSITION_LAYER_PROJECTION};
     XrCompositionLayerQuad quad = {XR_TYPE_COMPOSITION_LAYER_QUAD};
-    const XrCompositionLayerBaseHeader *layers[2];
+    XrCompositionLayerQuad wrist = {XR_TYPE_COMPOSITION_LAYER_QUAD};
+    XrCompositionLayerQuad wheel = {XR_TYPE_COMPOSITION_LAYER_QUAD};
+    const XrCompositionLayerBaseHeader *layers[4];
     XrPosef pose[2];
     XrFovf fov[2];
     int e;
@@ -861,6 +1161,7 @@ static void frame(void)
     fei.displayTime = fs.predictedDisplayTime;
     fei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
     write_pose(fs.predictedDisplayTime);
+    wheel_update();
     if (fs.shouldRender && copy_latest_frame(pose, fov)) {
         for (e = 0; e < 2; e++) {
             pv[e].pose = pose[e];
@@ -888,6 +1189,30 @@ static void frame(void)
             quad.size.width = hud_width;
             quad.size.height = hud_width * (float)hud_h / (float)hud_w;
             layers[fei.layerCount++] = (const XrCompositionLayerBaseHeader *)&quad;
+            if (hand_ok[0]) {
+                /* on the back of the left hand, tilted towards the face */
+                XrPosef off = {{-0.5f, 0.0f, 0.0f, 0.8660254f}, {0.0f, 0.04f, 0.10f}};
+                wrist = quad;
+                wrist.space = local_space;
+                wrist.subImage.swapchain = wrist_swapchain;
+                wrist.subImage.imageRect.extent.width = (int32_t)wrist_w;
+                wrist.subImage.imageRect.extent.height = (int32_t)wrist_h;
+                wrist.pose = pose_mul(hand_pose[0], off);
+                wrist.size.width = 0.16f;
+                wrist.size.height = 0.16f * (float)wrist_h / (float)wrist_w;
+                layers[fei.layerCount++] = (const XrCompositionLayerBaseHeader *)&wrist;
+            }
+        }
+        if (wheel_open && wheel_drawn != -2) {
+            wheel.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+            wheel.space = local_space;
+            wheel.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+            wheel.subImage.swapchain = wheel_swapchain;
+            wheel.subImage.imageRect.extent.width = WHEEL_PX;
+            wheel.subImage.imageRect.extent.height = WHEEL_PX;
+            wheel.pose = wheel_pose;
+            wheel.size.width = wheel.size.height = 0.30f;
+            layers[fei.layerCount++] = (const XrCompositionLayerBaseHeader *)&wheel;
         }
         fei.layers = layers;
     }
@@ -903,6 +1228,7 @@ int main(void)
     create_vulkan();
     create_session();
     create_actions();
+    create_wheel_buffer();
     choose_eye_size();
     {
         const char *d = getenv("VKVR_HUD_DIST"), *w = getenv("VKVR_HUD_WIDTH");

@@ -39,7 +39,7 @@ static inline socklen_t vkvr_socket_addr(struct sockaddr_un *a)
     return (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + n);
 }
 #define VKVR_MAGIC 0x52564b56u /* "VKVR" */
-#define VKVR_VERSION 3u
+#define VKVR_VERSION 4u
 #define VKVR_IMAGES 3u
 #define VKVR_NONE 0xffffffffu
 
@@ -51,6 +51,9 @@ static inline socklen_t vkvr_socket_addr(struct sockaddr_un *a)
 #define VKVR_BTN_RELOAD     (1u << 5)
 #define VKVR_BTN_FLASHLIGHT (1u << 6)
 #define VKVR_BTN_RECENTER   (1u << 7)
+#define VKVR_BTN_WHEEL      (1u << 8)   /* weapon wheel (handled by the bridge) */
+
+#define VKVR_SLOTS 7
 
 struct vkvr_hello {
     uint32_t magic, version;
@@ -81,7 +84,14 @@ struct vkvr_shm {
     float eye_tan[2][4];        /* left, right, down, up tangents per eye */
     float move[2], turn[2];     /* thumbsticks, -1..1 (x right, y forward) */
     uint32_t buttons;           /* VKVR_BTN_* held */
-    uint32_t smooth_turn;       /* settings (the game gets no environment) */
+    float hand_q[2][4];         /* controller aim poses (LOCAL), 0 left 1 right */
+    float hand_p[2][3];
+    uint32_t hand_valid[2];
+    uint32_t select_seq;        /* bumped when the weapon wheel picks a slot */
+    uint32_t select_slot;       /* 1..VKVR_SLOTS */
+    /* settings (the game gets no environment) */
+    uint32_t smooth_turn;
+    float vm_offset[3];         /* viewmodel grip in eye space, game units */
     uint32_t in_use;            /* image the bridge is copying, or VKVR_NONE */
     /* game -> bridge */
     uint32_t frame_seq;         /* odd while being written */

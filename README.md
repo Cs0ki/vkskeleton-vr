@@ -13,28 +13,36 @@ in a separate 64-bit helper process that shares eye images and head poses with
 the game. See [docs/DESIGN.md](docs/DESIGN.md) for the architecture and the
 milestone plan.
 
-> **Status:** milestone 4 (in testing) — stereo, 6DoF head tracking (lean and
-> crouch move the camera; the player itself does not move), the HUD/menus on
-> a panel in front of you, and Touch controller controls. You aim with your
-> head (the crosshair is the centre of the panel).
+> **Status:** milestone 5 (in testing) — stereo, 6DoF head tracking (lean and
+> crouch move the camera; the player itself does not move), tracked
+> controllers: the weapon is in your right hand and you aim with it, health
+> and armour sit on your left wrist, the rest of the HUD/menus on a panel in
+> front of you, and an Alyx-style weapon wheel.
 
 | Control | Action |
 |---|---|
-| Left stick | walk |
+| Left stick | walk (where you look) |
 | Right stick left/right | turn (snap 45°; `VKVR_SMOOTH_TURN=1` for smooth) |
 | Right stick click | recentre (forward = where you look now) |
+| Right grip (hold) | weapon wheel: move the hand to a number, release |
 | Right trigger / left trigger | attack / secondary attack |
 | A / B | jump / duck |
 | X / Y | use / reload |
 | Left grip | flashlight |
 
-Weapon selection and the menu stay on keyboard/mouse for now.
-`VKVR_HUD_DIST` (metres, default 1.4) and `VKVR_HUD_WIDTH` (default 1.6)
-place the panel.
+While VR is connected the game's `hud_fastswitch` is set to 1 (so the wheel
+switches weapons at once) and restored when the bridge disconnects; quitting
+the game while connected keeps it at 1. `crosshair 0` hides the screen
+crosshair, which no longer matches the hand.
+
+Bridge settings (environment of `play_vr.sh`): `VKVR_RES_SCALE` (eye
+resolution, default 1), `VKVR_HUD_DIST` / `VKVR_HUD_WIDTH` (panel, metres,
+default 1.4 / 1.6), `VKVR_VM_OFFSET="x,y,z"` (where the weapon's grip sits in
+the game's view, game units right/up/back, default `4,-6,-10`: change it if
+the gun floats away from your hand).
 
 Tips: set the game's FOV to ~110–120 (`default_fov 115`) so the engine does
-not cull what the eyes see at the edges. `VKVR_RES_SCALE=0.75 ./play_vr.sh`
-renders at 75% of the headset's recommended per-eye size if it is too slow.
+not cull what the eyes see at the edges.
 
 ## Build and play
 
