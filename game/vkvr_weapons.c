@@ -21,6 +21,7 @@
 #include "vkvr_hud.h"
 
 #include <stdint.h>
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -43,10 +44,12 @@ static void *const *engine;            /* the engine's own table */
 static void *eng_copy[ENG_TABLE];      /* what client.so gets */
 static fn_initialize real_initialize;
 static fn_txfer real_txfer;
-static fn_msg real_weaponlist, real_health, real_battery, real_saytext;
+static fn_msg real_weaponlist, real_health, real_battery, real_saytext, real_custweapon,
+    real_weaponspr;
 
 static struct {
     char name[64];
+    char sprite[64], dir[64];          /* HUD file: sprites/[dir/]sprite.txt */
     int bucket, pos, known, owned;
     int icon_state;                    /* 0 not tried, 1 ok, -1 none */
     struct vkvr_icon icon;
@@ -73,9 +76,11 @@ static int msg_weaponlist(const char *name, int size, void *buf)
         int sven = (int)n + 1 + 15 <= size;
         int id = sven ? f[12] | f[13] << 8 : f[6];
         if (id > 0 && id < MAX_WEAPONS && n < sizeof(weap[0].name)) {
-            if (strcmp(weap[id].name, (const char *)b))
-                weap[id].icon_state = 0;
             memcpy(weap[id].name, b, n + 1);
+            memcpy(weap[id].sprite, b, n + 1); /* as the HUD: a fresh entry */
+            weap[id].dir[0] = 0;
+            weap[id].icon_state = 0;
+            list_count = -1;
             weap[id].bucket = (signed char)f[sven ? 10 : 4];
             weap[id].pos = (signed char)f[sven ? 11 : 5];
             weap[id].known = 1;
@@ -86,6 +91,35 @@ static int msg_weaponlist(const char *name, int size, void *buf)
         fprintf(stderr, "vkvr: WeaponList message of %d bytes not understood\n", size);
     }
     return real_weaponlist ? real_weaponlist(name, size, buf) : 1;
+}
+
+/* Sven: CustWeapon / WeaponSpr = short id, string: the HUD file's
+ * directory / name for custom weapons (svencoop_sdk cl_dll/ammo.cpp) */
+static void set_hud_file(const unsigned char *b, int size, int dir)
+{
+    int id = size >= 3 ? b[0] | b[1] << 8 : 0;
+    size_t n = size >= 3 ? strnlen((const char *)b + 2, (size_t)size - 2) : 0;
+    char *dst;
+    if (id <= 0 || id >= MAX_WEAPONS || n >= sizeof(weap[0].dir))
+        return;
+    dst = dir ? weap[id].dir : weap[id].sprite;
+    memcpy(dst, b + 2, n);
+    dst[n] = 0;
+    weap[id].icon_state = 0;
+    list_count = -1; /* republish with the new icon */
+    changed = 1;
+}
+
+static int msg_custweapon(const char *name, int size, void *buf)
+{
+    set_hud_file(buf, size, 1);
+    return real_custweapon ? real_custweapon(name, size, buf) : 1;
+}
+
+static int msg_weaponspr(const char *name, int size, void *buf)
+{
+    set_hud_file(buf, size, 0);
+    return real_weaponspr ? real_weaponspr(name, size, buf) : 1;
 }
 
 static int msg_health(const char *name, int size, void *buf)
@@ -121,6 +155,8 @@ static int hook_user_msg(const char *name, fn_msg fn)
         {"Health", &real_health, msg_health},
         {"Battery", &real_battery, msg_battery},
         {"SayText", &real_saytext, msg_saytext},
+        {"CustWeapon", &real_custweapon, msg_custweapon},
+        {"WeaponSpr", &real_weaponspr, msg_weaponspr},
     };
     unsigned i;
     for (i = 0; i < sizeof(m) / sizeof(m[0]); i++)
@@ -189,8 +225,14 @@ void *read_game_file(const char *rel, long *len)
         FILE *f;
         char *d;
         snprintf(path, sizeof(path), "%s/%s", dirs[i], rel);
-        if (!(f = fopen(path, "rb")))
-            continue;
+        if (!(f = fopen(path, "rb"))) {
+            /* the game's file system ignores case; most files are lowercase */
+            char *c;
+            for (c = path + strlen(dirs[i]); *c; c++)
+                *c = (char)tolower((unsigned char)*c);
+            if (!(f = fopen(path, "rb")))
+                continue;
+        }
         fseek(f, 0, SEEK_END);
         *len = ftell(f);
         fseek(f, 0, SEEK_SET);
@@ -334,9 +376,13 @@ void weapons_update(struct vkvr_shm *s)
     memcpy(list_ids, ids, sizeof(int) * (size_t)n);
     list_count = n;
     for (i = 0; i < n; i++)
-        if (!weap[ids[i]].icon_state)
+        if (!weap[ids[i]].icon_state) {
+            char txt[130];
+            snprintf(txt, sizeof(txt), "%s%s%s", weap[ids[i]].dir,
+                     weap[ids[i]].dir[0] ? "/" : "", weap[ids[i]].sprite);
             weap[ids[i]].icon_state =
-                load_txt_sprite(weap[ids[i]].name, "weapon", &weap[ids[i]].icon) ? 1 : -1;
+                load_txt_sprite(txt, "weapon", &weap[ids[i]].icon) ? 1 : -1;
+        }
     __atomic_add_fetch(&s->wheel_seq, 1, __ATOMIC_ACQ_REL);
     s->wheel_count = (uint32_t)n;
     for (i = 0; i < n; i++) {
@@ -350,9 +396,15 @@ void weapons_update(struct vkvr_shm *s)
     for (j = 0, i = 0; i < MAX_WEAPONS; i++)
         j += weap[i].known;
     fprintf(stderr, "vkvr: weapon wheel (%d known): %d weapon(s):", j, n);
-    for (j = 0; j < n; j++)
-        fprintf(stderr, " %s%s", weap[ids[j]].name,
-                weap[ids[j]].icon_state == 1 ? "" : "(no icon)");
+    for (j = 0; j < n; j++) {
+        fprintf(stderr, " %s%s%s%s%s", weap[ids[j]].name,
+                weap[ids[j]].icon_state == 1 ? "" : "(no icon: sprites/",
+                weap[ids[j]].icon_state == 1 ? "" : weap[ids[j]].dir,
+                weap[ids[j]].icon_state == 1 || !weap[ids[j]].dir[0] ? "" : "/",
+                weap[ids[j]].icon_state == 1 ? "" : weap[ids[j]].sprite);
+        if (weap[ids[j]].icon_state != 1)
+            fprintf(stderr, ".txt)");
+    }
     fprintf(stderr, "\n");
 }
 

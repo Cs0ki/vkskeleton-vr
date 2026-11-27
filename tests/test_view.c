@@ -67,12 +67,12 @@ int main(void)
         engine = fake_eng;
         eo[0] = 10, eo[1] = 0, eo[2] = 5;
         ea[0] = -a[0], ea[1] = a[1], ea[2] = a[2];
-        assert(place_viewmodel(w, fru)); /* identity: unchanged */
+        assert(place_viewmodel(w)); /* identity: unchanged */
         assert(fabsf(ea[0] + a[0]) < 1e-3f && fabsf(ea[1] - a[1]) < 1e-3f &&
                fabsf(ea[2] - a[2]) < 1e-3f && fabsf(eo[0] - 10) < 1e-4f);
         w[0] = 0, w[1] = 1, w[4] = -1, w[5] = 0; /* 90 deg about +z (up) */
         w[12] = 1;
-        assert(place_viewmodel(w, fru));
+        assert(place_viewmodel(w));
         assert(fabsf(ea[0] + a[0]) < 1e-3f && fabsf(fmodf(ea[1] - (a[1] + 90) + 720, 360)) < 1e-3f &&
                fabsf(ea[2] - a[2]) < 1e-3f);
         assert(fabsf(eo[0] - 1) < 1e-4f && fabsf(eo[1] - 10) < 1e-4f && fabsf(eo[2] - 5) < 1e-4f);

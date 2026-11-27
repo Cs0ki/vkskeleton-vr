@@ -596,9 +596,9 @@ static void angle_axes(float pitch, float yaw, float roll, float ax[3][3])
 /* Move the game's viewmodel entity by world transform w = Vh^-1 * vm * Vh,
  * so the engine draws it at the hand and muzzle flashes, shells and other
  * effects at its attachments follow. 0 if the entity isn't reachable. */
-static int place_viewmodel(const float *w, const float *fru0)
+static int place_viewmodel(const float *w)
 {
-    static int psign; /* studio pitch vs view pitch, found on first use */
+    const int psign = -1; /* studio pitch = -view pitch (svencoop_sdk view.cpp) */
     void *const *eng = weapons_engine();
     char *ent;
     float *o, *a, ax[3][3], n[3][3], no[3], vp;
@@ -609,16 +609,6 @@ static int place_viewmodel(const float *w, const float *fru0)
         return 0;
     o = (float *)(ent + ENT_ORIGIN);
     a = (float *)(ent + ENT_ANGLES);
-    if (!psign) { /* the client aims the gun along its view: pick the sign that agrees */
-        float dm, dp;
-        angle_axes(-a[0], a[1], a[2], ax);
-        dm = ax[0][0] * fru0[0] + ax[0][1] * fru0[1] + ax[0][2] * fru0[2];
-        angle_axes(a[0], a[1], a[2], ax);
-        dp = ax[0][0] * fru0[0] + ax[0][1] * fru0[1] + ax[0][2] * fru0[2];
-        psign = dm >= dp ? -1 : 1;
-        fprintf(stderr, "vkvr: viewmodel entity moved to the hand (pitch sign %d, dot %.2f/%.2f)\n",
-                psign, dm, dp);
-    }
     angle_axes(psign * a[0], a[1], a[2], ax);
     for (k = 0; k < 3; k++)
         for (r = 0; r < 3; r++)
@@ -846,7 +836,7 @@ void vkx_view(float *p)
             view_matrix(p, p + 6, 0, vc);
             mul4(vm_mat, vc, dm);
             mul4(vhi, dm, dm);
-            vm_valid = !place_viewmodel(dm, fru0);
+            vm_valid = !place_viewmodel(dm);
         }
         laser_valid = 1;
     }

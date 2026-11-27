@@ -30,4 +30,13 @@ int main(void){
     assert(!owned(2));
     puts("WeaponList ok");
   }
+  { /* custom weapon: CustWeapon gives the HUD file's directory; names ignore case */
+    static const unsigned char cw[] = {2, 0, 'i','n','s','2','/','m','e','l',0};
+    struct vkvr_icon ic;
+    msg_custweapon("CustWeapon", sizeof cw, (void *)cw);
+    assert(!strcmp(weap[2].dir, "ins2/mel") && !weap[2].icon_state);
+    assert(load_txt_sprite("ins2/mel/weapon_ins2kabar", "weapon", &ic) && ic.w);
+    assert(load_txt_sprite("weapon_9mmAR", "weapon", &ic) && ic.w);
+    puts("custom weapons ok");
+  }
   return 0;}
