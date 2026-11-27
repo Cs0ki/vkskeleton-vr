@@ -55,8 +55,8 @@ hidden in memory; the files are not changed).
 Screen shake (explosions, some weapons) is turned off in VR, and nothing the
 game does to the view angles (recoil, concussion, forced angles, teleports)
 turns the VR view: only your head and the right stick do.
-Point the laser at a player and their info (name, health, armour, score, as
-Sven's green text) floats beside them.
+Point the laser at a player or monster and the server's info text on it
+(Friend/Enemy/Player, health, armour...) floats beside it, in its colours.
 
 Tips: set the game's FOV to ~110–120 (`default_fov 115`) so the engine does
 not cull what the eyes see at the edges.

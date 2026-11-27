@@ -46,14 +46,15 @@ int main(int argc, char **argv)
         ppm(argv[1], "chat.ppm", &s.chat);
         ppm(argv[1], "label.ppm", &s.label);
     }
-    hud_player_score(2, 12, 87, 50);  /* the laser on player 2: green info */
-    hud_set_target(2);
-    hud_update(&s);
-    assert(lit(&s.label) > 500);
+    hud_info_text("Friend:  Barney\nHealth:  100\nArmor:   0\nFrags:    0\n", 7, 207, 95);
+    hud_update(&s);                   /* the server's aim info: green, 4 rows */
+    assert(lit(&s.label) > 500 && s.label.h > 4 * 12 * SCALE);
     if (argc > 1)
         ppm(argv[1], "player.ppm", &s.label);
-    hud_set_target(0);
+    hud_status_text(1, "", 1);        /* no status bar either */
+    info_until = 0;                   /* held 1.81 s: gone after */
     hud_update(&s);
+    assert(!hud_label_on());
     hud_update(&s);                 /* nothing changed: not republished */
     assert(s.vitals.seq == 2);
     hud_set_health(20);             /* red now */

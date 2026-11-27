@@ -774,7 +774,7 @@ static void label_place(struct vkvr_shm *s, const float *p, const float *q, cons
     static uint32_t anchor_seq;
     static int anchor_ok;
     void *const *eng = weapons_engine();
-    int player = hud_label_player(), r;
+    int player = aim_target ? aim_target : hud_label_player(), r;
     float v[16], e[3], m[3][3];
     char *ent;
 
@@ -1034,7 +1034,6 @@ void vkx_view(float *p)
             }
         }
     }
-    hud_set_target(aim_target);
     label_place(s, p, q, pos);
 }
 

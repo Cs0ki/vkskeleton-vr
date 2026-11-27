@@ -39,19 +39,19 @@ static const uint8_t chat_white[3] = {230, 230, 230};
 static int health = -1, armor = -1, vitals_dirty = 1, chat_dirty = 1, label_dirty = 1;
 
 /* status bar (what you aim at): the server's format lines and values */
-#define STATUS_LINES 4
+#define STATUS_LINES 6
 #define STATUS_VALUES 32
 #define STATUS_MAX 128
 #define ENG_GET_PLAYER_INFO 21           /* cl_enginefunc_t pfnGetPlayerInfo */
 static char status_fmt[STATUS_LINES][STATUS_MAX], status_line[STATUS_LINES][STATUS_MAX];
 static int status_val[STATUS_VALUES] = {1}, status_player;
 
-/* players' score info, and the player the laser is on (Sven's green
- * "Player / Health / Armor / Score" text) */
-#define MAX_PLAYERS 64
-static struct { float score, health, armor; int known; } pinfo[MAX_PLAYERS + 1];
-static int target;
-static const uint8_t id_green[3] = {100, 230, 100};
+/* Sven's info text on what you aim at ("Friend:  Barney\nHealth: ..."),
+ * a HUD message the server refreshes while you aim (player_monsterinfo.cpp) */
+#define INFO_HOLD_S 1.81                 /* its holdTime + fadeoutTime */
+static int info_on;
+static double info_until;
+static uint8_t info_rgb[3];
 static char chat[CHAT_LINES][CHAT_MAX]; /* keeps colour codes 1..4 */
 static int chat_n;
 static double chat_scroll_at;
@@ -262,40 +262,20 @@ static int parse_status(void)
     return player;
 }
 
-void hud_player_score(int player, float score, float health, float armor)
+void hud_info_text(const char *text, int r, int g, int b)
 {
-    if (player < 1 || player > MAX_PLAYERS)
-        return;
-    pinfo[player].score = score;
-    pinfo[player].health = health;
-    pinfo[player].armor = armor;
-    pinfo[player].known = 1;
-    if (player == target)
-        label_dirty = 1;
-}
-
-void hud_set_target(int player)
-{
-    if (player < 0 || player > MAX_PLAYERS)
-        player = 0;
-    if (player != target)
-        target = player, label_dirty = 1;
-}
-
-/* the target's lines, as Sven shows them; -128 = hidden, -1 = dead */
-static void target_lines(void)
-{
-    int n = 0;
+    int l;
     memset(status_line, 0, sizeof(status_line));
-    snprintf(status_line[n++], STATUS_MAX, "Player: %s", player_name(target));
-    if (pinfo[target].known && pinfo[target].health > -100)
-        snprintf(status_line[n++], STATUS_MAX, "Health: %d",
-                 pinfo[target].health < 0 ? 0 : (int)(pinfo[target].health + 0.5f));
-    if (pinfo[target].known && pinfo[target].armor > -100)
-        snprintf(status_line[n++], STATUS_MAX, "Armor: %d",
-                 pinfo[target].armor < 0 ? 0 : (int)(pinfo[target].armor + 0.5f));
-    if (pinfo[target].known)
-        snprintf(status_line[n++], STATUS_MAX, "Score: %d", (int)pinfo[target].score);
+    for (l = 0; l < STATUS_LINES && *text; l++) {
+        const char *e = strchr(text, '\n');
+        int n = e ? (int)(e - text) : (int)strlen(text);
+        snprintf(status_line[l], STATUS_MAX, "%.*s", n, text);
+        text += n + (e != NULL);
+    }
+    info_rgb[0] = (uint8_t)r, info_rgb[1] = (uint8_t)g, info_rgb[2] = (uint8_t)b;
+    info_on = 1;
+    info_until = hud_now() + INFO_HOLD_S;
+    label_dirty = 1;
 }
 
 int hud_label_on(void)
@@ -487,9 +467,9 @@ static void render_label(struct vkvr_panel *p)
         rows++;
         for (t = (const unsigned char *)status_line[l]; *t; t++)
             w += glyph_w(*t);
-        x = target ? 8 : ((int)p->w - w) / 2; /* player info: left-aligned */
+        x = info_on ? 8 : ((int)p->w - w) / 2; /* info text: left-aligned */
         for (t = (const unsigned char *)status_line[l]; *t && x + glyph_w(*t) <= (int)p->w; t++) {
-            draw_glyph(p, *t, x, y, target ? id_green : rows == 1 ? hud_blue : chat_white);
+            draw_glyph(p, *t, x, y, info_on ? info_rgb : rows == 1 ? hud_blue : chat_white);
             x += glyph_w(*t);
         }
         y += font_rowh * SCALE;
@@ -533,12 +513,15 @@ void hud_update(struct vkvr_shm *s)
         publish(&s->chat, render_chat);
         chat_dirty = 0;
     }
+    if (info_on && hud_now() >= info_until) { /* no longer aimed at */
+        info_on = 0;
+        memset(status_line, 0, sizeof(status_line));
+        label_dirty = 1;
+    }
     if (label_dirty) {
-        status_player = parse_status();
-        if (target) { /* the player the laser is on wins over the status bar */
-            target_lines();
-            status_player = target;
-        }
+        status_player = 0;
+        if (!info_on) /* the info text wins over the status bar */
+            status_player = parse_status();
         publish(&s->label, render_label);
         label_dirty = 0;
     }

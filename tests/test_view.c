@@ -25,6 +25,8 @@ static void fake_player(int i, float x, float y, float z, int msg)
     memcpy(fake_pl[i] + ENT_MODEL, &model, sizeof(model));
     memcpy(fake_pl[i] + ENT_MESSAGENUM, &msg, 4);
 }
+static unsigned char *fake_tm;
+static void *fake_text_message_get(const char *n) { return fake_tm; }
 static float fake_tr[16]; /* pmtrace_t: wall at x = 200 */
 static void *fake_trace(float *st, float *end, int fl, int hull, int ign)
 {
@@ -212,15 +214,29 @@ int main(void)
         assert(laser_player(from, dir, 1000) == 3); /* nearer */
         fake_player(3, 100, 0, 0, 4);
         assert(laser_player(from, dir, 1000) == 2); /* stale */
-        /* ScoreInfo for player 2 -> green lines */
-        memcpy(si + 1, &sc, 4);
-        memcpy(si + 9, &hp, 4);
-        memcpy(si + 13, &ar, 4);
-        msg_scoreinfo("ScoreInfo", 20, si);
-        hud_set_target(2);
-        target_lines();
-        assert(!strcmp(status_line[1], "Health: 55") && !strcmp(status_line[2], "Score: 7"));
-        hud_set_target(0);
+        /* the server's aim info arrives as a HUD text message */
+        {
+            static unsigned char tm[48];
+            static const char text[] = "Friend:  Barney\nHealth:  100\nArmor:   0\nFrags:    0\n";
+            const char *tp = text;
+            float x = 0.04f, hold = 1.75f;
+            tm[8] = 7, tm[9] = 207, tm[10] = 95;
+            memcpy(tm + 12, &x, 4);
+            memcpy(tm + 28, &hold, 4);
+            memcpy(tm + 40, &tp, sizeof(tp));
+            fake_tm = tm;
+            fake_eng[ENG_TEXT_MESSAGE_GET] = (void *)fake_text_message_get;
+            msg_hudtext("HudText", 16, "__TEXTMESSAGE3");
+            assert(info_on && !strcmp(status_line[0], "Friend:  Barney") &&
+                   !strcmp(status_line[3], "Frags:    0") && !status_line[4][0]);
+            assert(info_rgb[1] == 207);
+            info_on = 0;
+            memset(status_line, 0, sizeof(status_line));
+            x = 0.5f; /* some other HUD message: ignored */
+            memcpy(tm + 12, &x, 4);
+            msg_hudtext("HudText", 16, "__TEXTMESSAGE3");
+            assert(!info_on);
+        }
     }
     puts("view ok");
     return 0;

@@ -22,6 +22,7 @@
 
 #include <stdint.h>
 #include <ctype.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -46,7 +47,7 @@ static void *eng_copy[ENG_TABLE];      /* what client.so gets */
 static fn_initialize real_initialize;
 static fn_txfer real_txfer;
 static fn_msg real_weaponlist, real_health, real_battery, real_saytext, real_custweapon,
-    real_weaponspr, real_statustext, real_statusvalue, real_scoreinfo;
+    real_weaponspr, real_statustext, real_statusvalue, real_hudtext;
 
 static struct {
     char name[64];
@@ -171,19 +172,51 @@ static int msg_statusvalue(const char *name, int size, void *buf)
     return real_statusvalue ? real_statusvalue(name, size, buf) : 1;
 }
 
-/* Sven ScoreInfo: byte player, float score, long deaths, float health,
- * float armor (-128 hidden, -1 dead), ... (svencoop_sdk dlls/player.cpp) */
-static int msg_scoreinfo(const char *name, int size, void *buf)
+/* HudText: a message name; the engine holds the text (TextMessageGet,
+ * client_textmessage_t). Sven's info on what you aim at is the one at
+ * x 0.04 held 1.75 s (svencoop_sdk dlls/player_monsterinfo.cpp). */
+#define ENG_TEXT_MESSAGE_GET 25
+static int msg_hudtext(const char *name, int size, void *buf)
 {
-    const unsigned char *b = buf;
-    if (size >= 17) {
-        float frags, health, armor;
-        memcpy(&frags, b + 1, 4);
-        memcpy(&health, b + 9, 4);
-        memcpy(&armor, b + 13, 4);
-        hud_player_score(b[0], frags, health, armor);
+    const char *n = buf;
+    const unsigned char *m;
+    if (size >= 1 && engine && memchr(buf, 0, (size_t)size) &&
+        (m = ((void *(*)(const char *))engine[ENG_TEXT_MESSAGE_GET])(n[0] == '#' ? n + 1 : n))) {
+        float x, hold;
+        const char *text;
+        memcpy(&x, m + 12, 4);
+        memcpy(&hold, m + 28, 4);
+        memcpy(&text, m + 40, sizeof(text));
+        if (text && fabsf(x - 0.04f) < 0.001f && fabsf(hold - 1.75f) < 0.01f)
+            hud_info_text(text, m[8], m[9], m[10]); /* colour 2, the brighter */
     }
-    return real_scoreinfo ? real_scoreinfo(name, size, buf) : 1;
+    return real_hudtext ? real_hudtext(name, size, buf) : 1;
+}
+
+/* shortcut: diagnostic, to find the message with monster name/health.
+ * Logs the first 3 of every other message; remove once found. */
+static struct { char name[32]; fn_msg fn; int count; } traced[256];
+static int ntraced;
+
+static int msg_trace(const char *name, int size, void *buf)
+{
+    int i, k;
+    for (i = 0; i < ntraced; i++)
+        if (name && !strcmp(traced[i].name, name))
+            break;
+    if (i == ntraced)
+        return 1;
+    if (traced[i].count++ < 3) {
+        const unsigned char *b = buf;
+        fprintf(stderr, "vkvr: msg %s (%d):", name, size);
+        for (k = 0; k < size && k < 48; k++)
+            fprintf(stderr, " %02x", b[k]);
+        fprintf(stderr, " |");
+        for (k = 0; k < size && k < 64; k++)
+            fputc(b[k] >= 32 && b[k] < 127 ? b[k] : '.', stderr);
+        fprintf(stderr, "|\n");
+    }
+    return traced[i].fn ? traced[i].fn(name, size, buf) : 1;
 }
 
 static int hook_user_msg(const char *name, fn_msg fn)
@@ -197,7 +230,7 @@ static int hook_user_msg(const char *name, fn_msg fn)
         {"WeaponSpr", &real_weaponspr, msg_weaponspr},
         {"StatusText", &real_statustext, msg_statustext},
         {"StatusValue", &real_statusvalue, msg_statusvalue},
-        {"ScoreInfo", &real_scoreinfo, msg_scoreinfo},
+        {"HudText", &real_hudtext, msg_hudtext},
     };
     unsigned i;
     for (i = 0; i < sizeof(m) / sizeof(m[0]); i++)
@@ -206,6 +239,11 @@ static int hook_user_msg(const char *name, fn_msg fn)
             fn = m[i].ours;
             break;
         }
+    if (i == sizeof(m) / sizeof(m[0]) && name && ntraced < 256 && strlen(name) < 32) {
+        strcpy(traced[ntraced].name, name);
+        traced[ntraced++].fn = fn;
+        fn = msg_trace;
+    }
     return ((fn_hook_user_msg)engine[ENG_HOOK_USER_MSG])(name, fn);
 }
 
