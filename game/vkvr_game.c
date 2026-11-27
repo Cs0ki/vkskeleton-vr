@@ -23,6 +23,7 @@
 #include "vkx.h"
 #include "../common/vkvr_proto.h"
 #include "vkvr_weapons.h"
+#include "vkvr_hud.h"
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -307,6 +308,7 @@ static void try_connect(VkExtent2D extent)
     hud_w = su.hud_w;
     hud_h = su.hud_h;
     weapons_reset_publish();
+    hud_reset_publish();
     fprintf(stderr, "vkvr: connected to vkvr-bridge, eyes %ux%u, HUD %ux%u\n",
             2 * eye_w, eye_h, hud_w, hud_h);
 }
@@ -616,6 +618,7 @@ void vkx_view(float *p)
 
     /* weapon wheel */
     weapons_update(s);
+    hud_update(s);
     seq = __atomic_load_n(&s->select_seq, __ATOMIC_ACQUIRE);
     if (!select_init) {
         select_seen = seq;

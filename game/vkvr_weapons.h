@@ -9,3 +9,9 @@ void *const *weapons_engine(void);          /* cl_enginefunc_t, or NULL */
 void weapons_update(struct vkvr_shm *s);    /* game thread, each frame */
 void weapons_reset_publish(void);           /* new bridge connection */
 void weapons_select(uint32_t list, uint32_t index);
+
+struct vkvr_icon;
+/* game files (svencoop_addon, _downloads, svencoop, valve); malloc'd */
+void *read_game_file(const char *rel, long *len);
+/* sprite `entry` of sprites/<txtname>.txt into an icon */
+int load_txt_sprite(const char *txtname, const char *entry, struct vkvr_icon *icon);

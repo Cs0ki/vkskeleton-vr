@@ -3,19 +3,22 @@
  *
  * Wraps client.so's Initialize to see the engine function table, and through
  * it the client's user-message hooks: WeaponList (name, bucket, position,
- * id of every weapon), WeapPickup / CurWeapon (owned weapons) and InitHUD
- * (reset).  HUD_UpdateClientData gives the owned-weapon bits for ids < 32.
+ * id of every weapon) and, for the wrist HUD (vkvr_hud.c), Health, Battery
+ * and SayText.  Owned weapons come from HUD_TxferPredictionData, exactly as
+ * the game's weapon menu does it: weapon_data_t[id].m_iId != 0 (Sven Co-op
+ * SDK, cl_dll/entity.cpp and ammo.cpp UpdateWeaponList).
  * The owned weapons' HUD icons ("weapon" entry of sprites/<name>.txt, from
  * the .spr sheet it names) are decoded here and published in the shm; the
  * bridge draws the wheel, and a pick comes back as a wheel index, sent to
  * the server as the weapon's name (what the game's own weapon menu does).
  *
- * Message layouts are the HL SDK ones; Sven Co-op keeps them (sizes are
- * checked, and anything else is ignored).
+ * Message layouts are Sven Co-op 5.26's (ScriptedSnark/svencoop_sdk);
+ * sizes are checked, anything else is ignored.
  */
 #define _GNU_SOURCE
 #include "../common/vkvr_proto.h"
 #include "vkvr_weapons.h"
+#include "vkvr_hud.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -31,22 +34,23 @@
 typedef int (*fn_msg)(const char *name, int size, void *buf);
 typedef int (*fn_hook_user_msg)(const char *name, fn_msg fn);
 typedef int (*fn_initialize)(void *funcs, int version);
-typedef int (*fn_update_client_data)(void *cdata, float time);
+typedef void (*fn_txfer)(void *ps, const void *pps, void *pcd, const void *ppcd,
+                         void *wd, const void *pwd);
+#define WEAPON_DATA_SIZE 88 /* weapon_data_t: 22 four-byte fields */
 typedef int (*fn_cmd)(const char *);
 
 static void *const *engine;            /* the engine's own table */
 static void *eng_copy[ENG_TABLE];      /* what client.so gets */
 static fn_initialize real_initialize;
-static fn_update_client_data real_update_client_data;
-static fn_msg real_weaponlist, real_curweapon, real_weappickup;
+static fn_txfer real_txfer;
+static fn_msg real_weaponlist, real_health, real_battery, real_saytext;
 
 static struct {
     char name[64];
-    int bucket, pos, known, picked;
+    int bucket, pos, known, owned;
     int icon_state;                    /* 0 not tried, 1 ok, -1 none */
     struct vkvr_icon icon;
 } weap[MAX_WEAPONS];
-static uint32_t weapon_bits;
 static int list_ids[VKVR_WHEEL_MAX], list_count = -1;
 static uint32_t list_seq;              /* wheel_seq the list was published as */
 static int changed = 1;
@@ -55,15 +59,12 @@ void *const *weapons_engine(void) { return engine; }
 
 /* ---------------------------------------------------------- messages */
 
-static void diag(const char *what, int size, const void *buf, int *count);
-
 static int msg_weaponlist(const char *name, int size, void *buf)
 {
     const unsigned char *b = buf;
     size_t n = size > 0 ? strnlen((const char *)b, (size_t)size) : 0;
-    static int logged, nd;
+    static int logged;
 
-    diag("WeaponList", size, buf, &nd);
     /* Sven Co-op: name, ammo1 (byte), max1 (long), ammo2 (byte), max2
      * (long), slot, pos (bytes), id (short), flags = 15 bytes after the name.
      * HL: all bytes, 8. */
@@ -87,53 +88,39 @@ static int msg_weaponlist(const char *name, int size, void *buf)
     return real_weaponlist ? real_weaponlist(name, size, buf) : 1;
 }
 
-/* First messages of each kind, as hex: to check Sven's layouts in the log */
-static void diag(const char *what, int size, const void *buf, int *count)
+static int msg_health(const char *name, int size, void *buf)
 {
-    const unsigned char *b = buf;
-    int i;
-    if (*count >= 40)
-        return;
-    (*count)++;
-    fprintf(stderr, "vkvr: msg %s (%d):", what, size);
-    for (i = 0; i < size && i < 48; i++)
-        fprintf(stderr, " %02x", b[i]);
-    fprintf(stderr, "\n");
-}
-
-static void picked(int id)
-{
-    if (id > 0 && id < MAX_WEAPONS && !weap[id].picked) {
-        weap[id].picked = 1;
-        changed = 1;
+    int32_t v;
+    if (size >= 4) { /* READ_LONG */
+        memcpy(&v, buf, 4);
+        hud_set_health(v);
     }
+    return real_health ? real_health(name, size, buf) : 1;
 }
 
-static int msg_curweapon(const char *name, int size, void *buf)
+static int msg_battery(const char *name, int size, void *buf)
 {
     const unsigned char *b = buf;
-    static int n;
-    diag("CurWeapon", size, buf, &n);
-    if (size >= 3 && b[0]) /* state, id (short in Sven), ... */
-        picked(b[1] | b[2] << 8);
-    return real_curweapon ? real_curweapon(name, size, buf) : 1;
+    if (size >= 2) /* READ_SHORT */
+        hud_set_armor((int16_t)(b[0] | b[1] << 8));
+    return real_battery ? real_battery(name, size, buf) : 1;
 }
 
-static int msg_weappickup(const char *name, int size, void *buf)
+static int msg_saytext(const char *name, int size, void *buf)
 {
-    static int n;
-    diag("WeapPickup", size, buf, &n);
-    if (size >= 2) /* id (short in Sven) */
-        picked(((const unsigned char *)buf)[0] | ((const unsigned char *)buf)[1] << 8);
-    return real_weappickup ? real_weappickup(name, size, buf) : 1;
+    const char *b = buf;
+    if (size >= 2) /* READ_BYTE client, READ_STRING text */
+        hud_add_chat(b + 1, size - 1);
+    return real_saytext ? real_saytext(name, size, buf) : 1;
 }
 
 static int hook_user_msg(const char *name, fn_msg fn)
 {
     static const struct { const char *name; fn_msg *real, ours; } m[] = {
         {"WeaponList", &real_weaponlist, msg_weaponlist},
-        {"CurWeapon", &real_curweapon, msg_curweapon},
-        {"WeapPickup", &real_weappickup, msg_weappickup},
+        {"Health", &real_health, msg_health},
+        {"Battery", &real_battery, msg_battery},
+        {"SayText", &real_saytext, msg_saytext},
     };
     unsigned i;
     for (i = 0; i < sizeof(m) / sizeof(m[0]); i++)
@@ -155,20 +142,25 @@ static int wrap_initialize(void *funcs, int version)
     return real_initialize(eng_copy, version);
 }
 
-static int wrap_update_client_data(void *cdata, float time)
+/* The client copies the engine's weapon data, then its weapon menu takes a
+ * weapon as owned when weapon_data_t[id].m_iId is set. */
+static void wrap_txfer(void *ps, const void *pps, void *pcd, const void *ppcd,
+                       void *wd, const void *pwd)
 {
-    int r = real_update_client_data(cdata, time);
-    uint32_t bits;
-    /* client_data_t: origin[3], viewangles[3], iWeaponBits, fov */
-    memcpy(&bits, (char *)cdata + 24, 4);
-    if (bits != weapon_bits) {
-        static int n;
-        if (n++ < 10)
-            fprintf(stderr, "vkvr: weapon bits %08x\n", bits);
-        weapon_bits = bits;
-        changed = 1;
+    int id;
+    real_txfer(ps, pps, pcd, ppcd, wd, pwd);
+    if (!wd)
+        return;
+    for (id = 1; id < MAX_WEAPONS; id++) {
+        int32_t m;
+        if (!weap[id].known)
+            continue; /* only ids from WeaponList: within the engine's array */
+        memcpy(&m, (char *)wd + (size_t)id * WEAPON_DATA_SIZE, 4);
+        if ((m != 0) != weap[id].owned) {
+            weap[id].owned = m != 0;
+            changed = 1;
+        }
     }
-    return r;
 }
 
 void *weapons_client_symbol(const char *name, void *real)
@@ -177,17 +169,16 @@ void *weapons_client_symbol(const char *name, void *real)
         real_initialize = (fn_initialize)real;
         return (void *)wrap_initialize;
     }
-    if (!strcmp(name, "HUD_UpdateClientData") && !real_update_client_data) {
-        fprintf(stderr, "vkvr: HUD_UpdateClientData hooked\n");
-        real_update_client_data = (fn_update_client_data)real;
-        return (void *)wrap_update_client_data;
+    if (!strcmp(name, "HUD_TxferPredictionData") && !real_txfer) {
+        real_txfer = (fn_txfer)real;
+        return (void *)wrap_txfer;
     }
     return NULL;
 }
 
 /* ------------------------------------------------------------- icons */
 
-static void *read_game_file(const char *rel, long *len)
+void *read_game_file(const char *rel, long *len)
 {
     static const char *dirs[] = {"svencoop_addon", "svencoop_downloads",
                                  "svencoop", "valve"};
@@ -273,17 +264,20 @@ static int load_sprite_rect(const char *spr, int x, int y, int w, int h,
     return ok;
 }
 
-/* The "weapon" icon from sprites/<name>.txt (640 resolution preferred). */
-static int load_icon(const char *name, struct vkvr_icon *icon)
+/* Sprite `entry` of sprites/<txtname>.txt (640 resolution preferred). */
+int load_txt_sprite(const char *txtname, const char *entry, struct vkvr_icon *icon)
 {
     char rel[128], *txt, *tok, *save = NULL;
     char best_spr[64] = "";
     int best_res = -1, bx = 0, by = 0, bw = 0, bh = 0, n, i;
     long len;
 
-    snprintf(rel, sizeof(rel), "sprites/%s.txt", name);
+    snprintf(rel, sizeof(rel), "sprites/%s.txt", txtname);
     if (!(txt = read_game_file(rel, &len)))
         return 0;
+    for (tok = txt; (tok = strstr(tok, "//")); ) /* blank out // comments */
+        while (*tok && *tok != '\n')
+            *tok++ = ' ';
     tok = strtok_r(txt, " \t\r\n", &save);
     n = tok ? atoi(tok) : 0;
     for (i = 0; i < n; i++) {
@@ -293,7 +287,7 @@ static int load_icon(const char *name, struct vkvr_icon *icon)
             ;
         if (k < 7)
             break;
-        if (!strcmp(f[0], "weapon")) {
+        if (!strcmp(f[0], entry)) {
             int res = atoi(f[1]);
             int score = res == 640 ? 100000 : res; /* 640 icons fit the wheel */
             if (score > best_res && strlen(f[2]) < sizeof(best_spr)) {
@@ -309,13 +303,9 @@ static int load_icon(const char *name, struct vkvr_icon *icon)
 
 /* ----------------------------------------------------- list and picks */
 
-/* Owned = seen in WeapPickup / CurWeapon.  Sven's weapon bits only carry
- * the suit (bit 31), so they are not used.
- * shortcut: a dropped weapon stays on the wheel until a map change; find
- * Sven's inventory message if that matters. */
 static int owned(int id)
 {
-    return weap[id].known && weap[id].picked;
+    return weap[id].known && weap[id].owned;
 }
 
 void weapons_update(struct vkvr_shm *s)
@@ -345,7 +335,8 @@ void weapons_update(struct vkvr_shm *s)
     list_count = n;
     for (i = 0; i < n; i++)
         if (!weap[ids[i]].icon_state)
-            weap[ids[i]].icon_state = load_icon(weap[ids[i]].name, &weap[ids[i]].icon) ? 1 : -1;
+            weap[ids[i]].icon_state =
+                load_txt_sprite(weap[ids[i]].name, "weapon", &weap[ids[i]].icon) ? 1 : -1;
     __atomic_add_fetch(&s->wheel_seq, 1, __ATOMIC_ACQ_REL);
     s->wheel_count = (uint32_t)n;
     for (i = 0; i < n; i++) {
@@ -358,8 +349,7 @@ void weapons_update(struct vkvr_shm *s)
     list_seq = __atomic_add_fetch(&s->wheel_seq, 1, __ATOMIC_ACQ_REL);
     for (j = 0, i = 0; i < MAX_WEAPONS; i++)
         j += weap[i].known;
-    fprintf(stderr, "vkvr: weapon wheel (%d known, bits %08x): %d weapon(s):", j,
-            weapon_bits, n);
+    fprintf(stderr, "vkvr: weapon wheel (%d known): %d weapon(s):", j, n);
     for (j = 0; j < n; j++)
         fprintf(stderr, " %s%s", weap[ids[j]].name,
                 weap[ids[j]].icon_state == 1 ? "" : "(no icon)");

@@ -39,7 +39,7 @@ static inline socklen_t vkvr_socket_addr(struct sockaddr_un *a)
     return (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + n);
 }
 #define VKVR_MAGIC 0x52564b56u /* "VKVR" */
-#define VKVR_VERSION 6u
+#define VKVR_VERSION 7u
 #define VKVR_IMAGES 3u
 #define VKVR_NONE 0xffffffffu
 
@@ -57,6 +57,14 @@ static inline socklen_t vkvr_socket_addr(struct sockaddr_un *a)
 #define VKVR_WHEEL_MAX 16   /* weapons on the wheel */
 #define VKVR_ICON_W 192     /* weapon icon (HUD sprite) size limit */
 #define VKVR_ICON_H 64
+
+/* Wrist panel image drawn by the game, RGB premultiplied (seq seqlock) */
+#define VKVR_PANEL_W 640
+#define VKVR_PANEL_H 160
+struct vkvr_panel {
+    uint32_t seq, w, h;
+    uint8_t rgba[VKVR_PANEL_W * VKVR_PANEL_H * 4];
+};
 
 /* A wheel entry's icon: RGB premultiplied, A = coverage (0 = additive). */
 struct vkvr_icon {
@@ -117,4 +125,6 @@ struct vkvr_shm {
     uint32_t wheel_seq;
     uint32_t wheel_count;       /* 0: no weapon list, use slot1..7 */
     struct vkvr_icon wheel_icon[VKVR_WHEEL_MAX];
+    /* left wrist: health/armour (inside of the wrist), chat (like a watch) */
+    struct vkvr_panel vitals, chat;
 };

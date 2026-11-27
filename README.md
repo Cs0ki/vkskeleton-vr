@@ -18,7 +18,8 @@ milestone plan.
 > the camera), a laser pointer from the right hand, tracked
 > controllers: the weapon is in your right hand and you aim with it; look at
 > your left wrist like a watch for the chat, turn it over (inside of the
-> wrist) for health and armour; the rest of the HUD/menus on a panel in
+> wrist) for health and armour, both drawn with the game's own HUD sprites
+> and console font from the game's messages; the HUD/menus on a panel in
 > front of you; Alyx-style weapon select: your weapons' HUD icons float in a
 > ring around your hand.
 
@@ -34,9 +35,14 @@ milestone plan.
 | Left grip | flashlight |
 
 The weapon ring lists the weapons you own (up to 16, by HUD slot) using the
-game's own HUD icons, and switches to the one you pick directly. If the game
-sends no weapon list it falls back to numbered slots 1–7 (the game's
-`slotN`). `crosshair 0` hides the screen crosshair, which no longer matches
+game's own HUD icons, and switches to the one you pick directly. Ownership
+and the message layouts follow the Sven Co-op 5.26 client as reconstructed
+in [svencoop_sdk](https://github.com/ScriptedSnark/svencoop_sdk) (used as a
+reference only; no code from it is included). If the game sends no weapon
+list the ring falls back to numbered slots 1–7 (the game's `slotN`).
+
+Tests (no headset needed): `tests/test_*.c`, see the comment at the top of
+each; `test_icons` and `test_hud` read the game's files. `crosshair 0` hides the screen crosshair, which no longer matches
 the hand.
 
 Bridge settings (environment of `play_vr.sh`): `VKVR_RES_SCALE` (eye

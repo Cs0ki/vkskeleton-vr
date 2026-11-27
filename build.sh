@@ -25,8 +25,9 @@ CFLAGS=(-m32 -O3 -msse2 -mfpmath=sse -fPIC -Wall -Wno-missing-braces
 gcc "${CFLAGS[@]}" -c vkskeleton/src/vkskeleton.c -o build/vkskeleton.o
 gcc "${CFLAGS[@]}" -c game/vkvr_game.c -o build/vkvr_game.o
 gcc "${CFLAGS[@]}" -c game/vkvr_weapons.c -o build/vkvr_weapons.o
+gcc "${CFLAGS[@]}" -c game/vkvr_hud.c -o build/vkvr_hud.o
 ld -m elf_i386 -shared -o build/vkskeleton-vr.so \
-    build/vkskeleton.o build/vkvr_game.o build/vkvr_weapons.o \
+    build/vkskeleton.o build/vkvr_game.o build/vkvr_weapons.o build/vkvr_hud.o \
     /usr/lib/i386-linux-gnu/libc.so.6 \
     /usr/lib/i386-linux-gnu/libm.so.6 \
     /usr/lib/i386-linux-gnu/libX11.so.6

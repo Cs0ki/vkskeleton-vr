@@ -2,6 +2,7 @@
  *   gcc -w -Ivkskeleton/src -o /tmp/test_view tests/test_view.c -lm && /tmp/test_view */
 #include "../game/vkvr_game.c"
 #include "../game/vkvr_weapons.c"
+#include "../game/vkvr_hud.c"
 #include <assert.h>
 int main(void)
 {
