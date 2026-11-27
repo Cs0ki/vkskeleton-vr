@@ -7,6 +7,15 @@
 static char fake_ent[3000];
 static void *fake_get_viewmodel(void) { return fake_ent; }
 static void *fake_eng[ENG_TABLE];
+static float fake_tr[16]; /* pmtrace_t: wall at x = 200 */
+static void *fake_trace(float *st, float *end, int fl, int hull, int ign)
+{
+    float t = (200 - st[0]) / (end[0] - st[0]);
+    int k;
+    for (k = 0; k < 3; k++)
+        fake_tr[5 + k] = st[k] + (end[k] - st[k]) * t;
+    return fake_tr;
+}
 int main(void)
 {
     /* angles 20 pitch, 135 yaw, 10 roll -> AngleVectors like vkx_view */
@@ -77,6 +86,15 @@ int main(void)
                fabsf(ea[2] - a[2]) < 1e-3f);
         assert(fabsf(eo[0] - 1) < 1e-4f && fabsf(eo[1] - 10) < 1e-4f && fabsf(eo[2] - 5) < 1e-4f);
         assert(!memcmp(fake_ent + ENT_CUR_ANGLES, ea, 12) && !memcmp(fake_ent + ENT_PREV_ORIGIN, eo, 12));
+    }
+    { /* hand 10 right, 20 down of the eye, laser straight ahead: the eye's
+       * shot must aim at the laser's hit point (200, -10, -20) */
+        float eye[3] = {0, 0, 0}, from[3] = {0, -10, -20}, dir[3] = {1, 0, 0};
+        fake_eng[ENG_PM_TRACELINE] = (void *)fake_trace;
+        converge_aim(eye, from, dir);
+        assert(fabsf(vr_angles[1] - rad2deg(atan2f(-10, 200))) < 1e-3f);
+        assert(fabsf(vr_angles[0] - rad2deg(asinf(20 / sqrtf(200 * 200 + 100 + 400)))) < 1e-3f);
+        assert(vr_angles[0] > 0); /* positive pitch = looking down */
     }
     puts("view ok");
     return 0;

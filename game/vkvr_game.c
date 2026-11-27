@@ -579,6 +579,39 @@ static void view_matrix(const float *org, const float *fru, int inv, float *m)
 #define ENT_ORIGIN 2888
 #define ENT_ANGLES 2900
 
+#define ENG_PM_TRACELINE 59
+typedef void *(*fn_traceline)(float *start, float *end, int flags, int hull, int ignore);
+
+/* The game fires from its eye (org0), not the hand: aim that ray at the
+ * point the hand's laser hits, so shots land where the laser points.
+ * from/dir: the laser in world space. */
+static void converge_aim(const float *org0, const float *from, const float *dir)
+{
+    void *const *eng = weapons_engine();
+    float end[3], st[3], hit[3], d[3], l;
+    int k;
+    void *tr;
+
+    if (!eng || !eng[ENG_PM_TRACELINE])
+        return;
+    for (k = 0; k < 3; k++) {
+        st[k] = from[k];
+        end[k] = from[k] + dir[k] * 8192.0f;
+    }
+    /* flags 0 = physents only, hull 2 = point (as cl_dll/view.cpp) */
+    tr = ((fn_traceline)eng[ENG_PM_TRACELINE])(st, end, 0, 2, -1);
+    if (!tr)
+        return;
+    memcpy(hit, (char *)tr + 20, sizeof(hit)); /* pmtrace_t.endpos */
+    for (k = 0; k < 3; k++)
+        d[k] = hit[k] - org0[k];
+    l = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+    if (l < 8.0f) /* hit right at the eye: keep the hand's angles */
+        return;
+    vr_angles[0] = rad2deg(asinf(-d[2] / l));
+    vr_angles[1] = rad2deg(atan2f(d[1], d[0]));
+}
+
 /* mathlib AngleMatrix columns: forward, left, up (degrees) */
 static void angle_axes(float pitch, float yaw, float roll, float ax[3][3])
 {
@@ -839,6 +872,16 @@ void vkx_view(float *p)
             vm_valid = !place_viewmodel(dm);
         }
         laser_valid = 1;
+        {
+            float vi[16], wf[3], wd[3];
+            view_matrix(p, p + 6, 1, vi);
+            for (r = 0; r < 3; r++) {
+                wf[r] = vi[r] * laser_from[0] + vi[4 + r] * laser_from[1] +
+                        vi[8 + r] * laser_from[2] + vi[12 + r];
+                wd[r] = vi[r] * laser_dir[0] + vi[4 + r] * laser_dir[1] + vi[8 + r] * laser_dir[2];
+            }
+            converge_aim(org0, wf, wd);
+        }
     }
 }
 
