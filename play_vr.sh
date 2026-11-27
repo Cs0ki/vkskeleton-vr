@@ -8,6 +8,15 @@ VR="$(cd "$(dirname "$0")" && pwd)"
 [[ -x "$VR/build/vkvr-bridge" && -f "$VR/build/vkskeleton-vr.so" ]] ||
     { echo "run ./build.sh first" >&2; exit 1; }
 
+# WiVRn only registers ~/.config/openxr/1/active_runtime.json at times;
+# fall back to its Flatpak manifest so the bridge always finds it.
+if [[ -z "${XR_RUNTIME_JSON:-}" && ! -e "${XDG_CONFIG_HOME:-$HOME/.config}/openxr/1/active_runtime.json" ]]; then
+    for m in "$HOME/.local/share/flatpak/app/io.github.wivrn.wivrn/current/active/files/share/openxr/1/openxr_wivrn.json" \
+             /var/lib/flatpak/app/io.github.wivrn.wivrn/current/active/files/share/openxr/1/openxr_wivrn.json; do
+        [[ -f "$m" ]] && { export XR_RUNTIME_JSON="$m"; break; }
+    done
+fi
+
 BRIDGE_PID=""
 if ! pgrep -x vkvr-bridge >/dev/null; then
     "$VR/build/vkvr-bridge" > "${TMPDIR:-/tmp}/vkvr-bridge.log" 2>&1 &
