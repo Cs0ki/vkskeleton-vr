@@ -13,7 +13,7 @@ in a separate 64-bit helper process that shares eye images and head poses with
 the game. See [docs/DESIGN.md](docs/DESIGN.md) for the architecture and the
 milestone plan.
 
-> **Status:** milestone 3 (in testing) — stereo rendering with the headset's
+> **Status:** milestone 3 (works on Quest 3) — stereo rendering with the headset's
 > per-eye view, and 6DoF head tracking (lean and crouch move the camera; the
 > player itself does not move). The HUD/menus are still drawn flat into each
 > eye (M4 moves them to a panel).
