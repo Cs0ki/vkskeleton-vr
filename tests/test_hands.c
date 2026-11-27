@@ -28,6 +28,9 @@ static void count(const char *hdr, int *drawn, int *hand_drawn)
     }
 }
 
+static char *zombie;
+static void *fake_extradata(void *model) { return zombie; }
+
 int main(void)
 {
     static const char *const models[] = {"models/v_9mmhandgun.mdl", "models/v_shotgun.mdl",
@@ -47,6 +50,19 @@ int main(void)
         printf("%s: %d meshes, %d hand -> hidden %d, %d left\n", models[i], before, hb, n, after);
         assert(hb > 0 && n == hb && ha == 0 && after == before - hb && after > 0);
         free(hdr);
+    }
+    { /* a monster's box from its model (studiohdr bbmin/bbmax) */
+        static void *api[8];
+        long len;
+        float mn[3], mx[3];
+        zombie = read_game_file("models/zombie.mdl", &len);
+        assert(zombie);
+        api[STUDIO_MOD_EXTRADATA] = (void *)fake_extradata;
+        studio_api = api;
+        assert(studio_bounds((void *)1, mn, mx));
+        printf("zombie box %.0f %.0f %.0f .. %.0f %.0f %.0f\n", mn[0], mn[1], mn[2], mx[0], mx[1], mx[2]);
+        assert(mx[2] > 40 && mx[2] < 120 && mn[2] > -10);
+        free(zombie);
     }
     puts("hands ok");
     return 0;

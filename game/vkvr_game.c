@@ -797,7 +797,20 @@ static int entity_live(const char *e)
     return model && msg == mymsg && e != me;
 }
 
-/* The entity whose box holds the point (8 units slack), smallest box first. */
+/* The entity's box: what the server sent, or its model's mesh box when the
+ * server leaves it out (many monsters). 0 if it has neither. */
+static int entity_box(const char *e, float mn[3], float mx[3])
+{
+    void *model;
+    memcpy(mn, e + ENT_MINS, 12);
+    memcpy(mx, e + ENT_MAXS, 12);
+    if (mx[0] > mn[0] && mx[1] > mn[1] && mx[2] > mn[2])
+        return 1;
+    memcpy(&model, e + ENT_MODEL, sizeof(model));
+    return studio_bounds(model, mn, mx);
+}
+
+/* The entity whose box holds the point (16 units slack), smallest box first. */
 static int entity_at(const float *pt)
 {
     int i, best = 0;
@@ -808,11 +821,15 @@ static int entity_at(const float *pt)
         int k, in = 1;
         if (!entity_live(e))
             continue;
+        if (!entity_box(e, mn, mx))
+            continue;
         memcpy(o, e + ENT_ORIGIN, 12);
-        memcpy(mn, e + ENT_MINS, 12);
-        memcpy(mx, e + ENT_MAXS, 12);
+        for (k = 0; k < 2; k++) { /* the mesh box turns with the model: use its reach */
+            float rr = fmaxf(fmaxf(-mn[0], mx[0]), fmaxf(-mn[1], mx[1]));
+            mn[k] = -rr, mx[k] = rr;
+        }
         for (k = 0; k < 3; k++)
-            in &= pt[k] >= o[k] + mn[k] - 8.0f && pt[k] <= o[k] + mx[k] + 8.0f;
+            in &= pt[k] >= o[k] + mn[k] - 16.0f && pt[k] <= o[k] + mx[k] + 16.0f;
         vol = (mx[0] - mn[0]) * (mx[1] - mn[1]) * (mx[2] - mn[2]);
         if (in && vol > 0 && vol < bv)
             bv = vol, best = i;
@@ -842,9 +859,11 @@ static void label_place(struct vkvr_shm *s, const float *p, const float *q, cons
     }
     if (anchor_seq != s->label.seq || !anchor_ok) { /* new text: what about? */
         anchor_seq = s->label.seq;
-        about = aim_target ? aim_target : hud_label_player();
-        if (!about && aim_hit_ok)
-            about = entity_at(aim_hit);
+        int found = aim_target ? aim_target : hud_label_player();
+        if (!found && aim_hit_ok)
+            found = entity_at(aim_hit);
+        if (found) /* a late refresh after the laser left: keep what it was */
+            about = found;
         if (!about && aim_hit_ok) {
             memcpy(anchor, aim_hit, sizeof(anchor));
             anchor[2] += 24.0f;
@@ -854,8 +873,8 @@ static void label_place(struct vkvr_shm *s, const float *p, const float *q, cons
     if (about && entity_live(ent = entity(about))) {
         float o[3], mn[3], mx[3], side;
         memcpy(o, ent + ENT_ORIGIN, 12);
-        memcpy(mn, ent + ENT_MINS, 12);
-        memcpy(mx, ent + ENT_MAXS, 12);
+        if (!entity_box(ent, mn, mx))
+            mn[0] = mn[1] = -16, mn[2] = 0, mx[0] = mx[1] = 16, mx[2] = 72;
         side = fmaxf(fmaxf(-mn[0], mx[0]), fmaxf(-mn[1], mx[1])) + 8.0f;
         for (r = 0; r < 3; r++) /* box centre, then out to your right of it */
             anchor[r] = o[r] + (mn[r] + mx[r]) * 0.5f + p[9 + r] * side;

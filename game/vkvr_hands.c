@@ -123,6 +123,25 @@ void *hands_client_symbol(const char *name, void *real)
     return NULL;
 }
 
+/* A studio model's box around its whole mesh (studiohdr_t bbmin/bbmax, or
+ * its first sequence's; model space); 0 if it is not a loaded studio model. */
+int studio_bounds(void *model, float mn[3], float mx[3])
+{
+    char *hdr;
+    if (!model || !studio_api || !studio_api[STUDIO_MOD_EXTRADATA] ||
+        !(hdr = ((fn_extradata)studio_api[STUDIO_MOD_EXTRADATA])(model)) ||
+        memcmp(hdr, "IDST", 4))
+        return 0;
+    memcpy(mn, hdr + 112, 12);
+    memcpy(mx, hdr + 124, 12);
+    if (!(mx[0] > mn[0] && mx[1] > mn[1] && mx[2] > mn[2]) && rd(hdr, 164) > 0) {
+        /* often left empty: the first sequence's box (mstudioseqdesc_t) */
+        memcpy(mn, hdr + rd(hdr, 168) + 96, 12);
+        memcpy(mx, hdr + rd(hdr, 168) + 108, 12);
+    }
+    return mx[0] > mn[0] && mx[1] > mn[1] && mx[2] > mn[2];
+}
+
 /* Called each frame with the viewmodel entity's model_t (name[64] first). */
 void hands_update(void *model)
 {
