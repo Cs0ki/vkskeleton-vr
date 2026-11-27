@@ -11,8 +11,9 @@
  * 3. Bridge -> game: the current head pose and each eye's pose relative to
  *    the head plus its field of view (pose_seq seqlock).
  *    Game -> bridge: the newest finished frame image (both eyes side by
- *    side, left eye at x = 0), and the head pose, eye poses and fields of
- *    view it was rendered with (frame_seq seqlock).  The bridge
+ *    side at the top, left eye at x = 0; the HUD below them at y = eye_h),
+ *    and the head pose, eye poses and fields of view it was rendered with
+ *    (frame_seq seqlock).  The bridge also publishes controller input.  The bridge
  *    marks the image it is copying in `in_use`; the game never writes the
  *    published (`latest`) or in-use image.
  */
@@ -38,18 +39,29 @@ static inline socklen_t vkvr_socket_addr(struct sockaddr_un *a)
     return (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + n);
 }
 #define VKVR_MAGIC 0x52564b56u /* "VKVR" */
-#define VKVR_VERSION 2u
+#define VKVR_VERSION 3u
 #define VKVR_IMAGES 3u
 #define VKVR_NONE 0xffffffffu
 
+#define VKVR_BTN_ATTACK     (1u << 0)
+#define VKVR_BTN_ATTACK2    (1u << 1)
+#define VKVR_BTN_JUMP       (1u << 2)
+#define VKVR_BTN_DUCK       (1u << 3)
+#define VKVR_BTN_USE        (1u << 4)
+#define VKVR_BTN_RELOAD     (1u << 5)
+#define VKVR_BTN_FLASHLIGHT (1u << 6)
+#define VKVR_BTN_RECENTER   (1u << 7)
+
 struct vkvr_hello {
     uint32_t magic, version;
-    uint32_t width, height;     /* game frame size */
+    uint32_t width, height;     /* game window size = HUD size */
 };
 
 struct vkvr_setup {
     uint32_t magic, version;
-    uint32_t width, height;     /* frame image: two eyes side by side */
+    uint32_t width, height;     /* frame image: eyes, HUD below */
+    uint32_t eye_w, eye_h;      /* one eye */
+    uint32_t hud_w, hud_h;
     uint32_t format;            /* VkFormat of the frame images */
     uint32_t image_count;       /* VKVR_IMAGES */
     uint32_t mem_size[VKVR_IMAGES];
@@ -67,6 +79,9 @@ struct vkvr_shm {
     float eye_q[2][4];          /* eye poses relative to the head (VIEW space) */
     float eye_p[2][3];
     float eye_tan[2][4];        /* left, right, down, up tangents per eye */
+    float move[2], turn[2];     /* thumbsticks, -1..1 (x right, y forward) */
+    uint32_t buttons;           /* VKVR_BTN_* held */
+    uint32_t smooth_turn;       /* settings (the game gets no environment) */
     uint32_t in_use;            /* image the bridge is copying, or VKVR_NONE */
     /* game -> bridge */
     uint32_t frame_seq;         /* odd while being written */
@@ -77,4 +92,5 @@ struct vkvr_shm {
     float frame_eye_q[2][4];    /* eye poses / fov it was rendered with */
     float frame_eye_p[2][3];
     float frame_eye_tan[2][4];
+    uint32_t frame_has_hud;
 };

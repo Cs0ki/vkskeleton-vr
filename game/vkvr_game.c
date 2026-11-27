@@ -7,11 +7,14 @@
  *    and position (movement since the first pose, in the body's frame);
  *  - eyes (game thread): the renderer replays each frame once per eye, side
  *    by side, with the headset's per-eye frustum and eye offset;
+ *  - HUD: 2D draws go to a separate image the bridge shows as a panel;
  *  - frame end (render side): connect to vkvr-bridge, import its shared frame
- *    images, copy the stereo image into a free one and publish it once its
- *    fence has signalled.
+ *    images, copy the eyes and HUD into a free one and publish it once its
+ *    fence has signalled;
+ *  - create move (game thread): controller sticks/buttons -> usercmd, aim
+ *    with the head; right stick turns (snap 45°, VKVR_SMOOTH_TURN=1 smooth).
  *
- * Milestone 3: stereo, 6DoF.  Protocol: ../common/vkvr_proto.h
+ * Milestone 4.  Protocol: ../common/vkvr_proto.h
  */
 #define _GNU_SOURCE
 #include "vkx.h"
@@ -45,7 +48,7 @@ static PFN_vkGetPhysicalDeviceProperties2 p_GetPhysicalDeviceProperties2;
 /* connection (render side) */
 static int sock_fd = -1;
 static struct vkvr_shm *shm;
-static uint32_t img_w, img_h;
+static uint32_t img_w, img_h, eye_w, eye_h, hud_w, hud_h;
 static VkImage img[VKVR_IMAGES];
 static VkDeviceMemory mem[VKVR_IMAGES];
 static double next_attempt;
@@ -56,6 +59,7 @@ static int retiring;
 static uint32_t pend_idx = VKVR_NONE;
 static VkFence pend_fence;
 static float pend_q[4], pend_p[3], pend_eq[2][4], pend_ep[2][3], pend_tan[2][4];
+static uint32_t pend_hud;
 
 /* poses the current game frame was rendered with (game thread) */
 static volatile int frame_pose_valid;
@@ -63,6 +67,14 @@ static float frame_q[4], frame_p[3];
 static float frame_eq[2][4], frame_ep[2][3], frame_tan[2][4];
 static int yaw0_set;
 static float yaw0, pos0[3];
+
+/* controls (game thread) */
+static float ctl_move[2];
+static uint32_t ctl_buttons, ctl_prev_buttons;
+static float turn_yaw;            /* stick turning, degrees, added to body */
+static int turn_latched;
+static int vr_angles_valid;
+static float vr_angles[3];        /* view angles incl. head: aim direction */
 
 /* game units per metre (GoldSrc: about one unit per inch) */
 #define UNITS_PER_M 39.37f
@@ -136,6 +148,7 @@ static void disconnect(const char *why)
     pend_idx = VKVR_NONE;
     frame_pose_valid = 0;
     yaw0_set = 0;
+    vr_angles_valid = 0;
     retiring = 1;
     retire_at = frame_no + 4; /* > FRAMES_IN_FLIGHT */
     next_attempt = now_s() + 2.0;
@@ -232,8 +245,10 @@ static void try_connect(VkExtent2D extent)
     }
     memcpy(fds, CMSG_DATA(cm), sizeof(fds));
     if (su.magic != VKVR_MAGIC || su.version != VKVR_VERSION ||
-        su.image_count != VKVR_IMAGES || su.width < 2 || su.width > 8192 ||
-        !su.height || su.height > 8192)
+        su.image_count != VKVR_IMAGES || su.width > 8192 || su.height > 8192 ||
+        !su.eye_w || !su.eye_h || su.hud_w != extent.width ||
+        su.hud_h != extent.height || 2 * su.eye_w > su.width ||
+        su.hud_w > su.width || su.eye_h + su.hud_h > su.height)
         ok = 0;
     if (ok && p_GetPhysicalDeviceProperties2) {
         pp.pNext = &idp;
@@ -261,7 +276,12 @@ static void try_connect(VkExtent2D extent)
     }
     img_w = su.width;
     img_h = su.height;
-    fprintf(stderr, "vkvr: connected to vkvr-bridge, stereo %ux%u\n", img_w, img_h);
+    eye_w = su.eye_w;
+    eye_h = su.eye_h;
+    hud_w = su.hud_w;
+    hud_h = su.hud_h;
+    fprintf(stderr, "vkvr: connected to vkvr-bridge, eyes %ux%u, HUD %ux%u\n",
+            2 * eye_w, eye_h, hud_w, hud_h);
 }
 
 static void barrier(VkCommandBuffer cb, VkImage image, VkImageLayout from,
@@ -294,6 +314,7 @@ static void publish_pending(void)
     memcpy(shm->frame_eye_q, pend_eq, sizeof(pend_eq));
     memcpy(shm->frame_eye_p, pend_ep, sizeof(pend_ep));
     memcpy(shm->frame_eye_tan, pend_tan, sizeof(pend_tan));
+    shm->frame_has_hud = pend_hud;
     shm->frame_count++;
     __atomic_store_n(&shm->latest, pend_idx, __ATOMIC_RELEASE);
     __atomic_add_fetch(&shm->frame_seq, 1, __ATOMIC_ACQ_REL);
@@ -302,7 +323,8 @@ static void publish_pending(void)
 
 void vkx_frame_end(VkCommandBuffer cb, VkImage swap_image, VkFormat format,
                    VkExtent2D extent, VkFence fence, const float proj_tan[4],
-                   VkImage eye_image, VkExtent2D eye_target)
+                   VkImage eye_image, VkExtent2D eye_target,
+                   VkImage hud_image)
 {
     uint32_t latest, in_use, k, idx = VKVR_NONE;
     VkImageBlit blit = {0};
@@ -328,6 +350,10 @@ void vkx_frame_end(VkCommandBuffer cb, VkImage swap_image, VkFormat format,
             disconnect("bridge closed the connection");
             return;
         }
+    }
+    if (extent.width != hud_w || extent.height != hud_h) {
+        disconnect("window resized; reconnecting to the bridge");
+        return;
     }
     publish_pending();
     if (!eye_image || pend_idx != VKVR_NONE)
@@ -359,14 +385,29 @@ void vkx_frame_end(VkCommandBuffer cb, VkImage swap_image, VkFormat format,
     blit.dstSubresource = blit.srcSubresource;
     blit.srcOffsets[1].x = (int32_t)eye_target.width;
     blit.srcOffsets[1].y = (int32_t)eye_target.height;
-    blit.dstOffsets[1].x = (int32_t)img_w;
-    blit.dstOffsets[1].y = (int32_t)img_h;
+    blit.dstOffsets[1].x = (int32_t)(2 * eye_w);
+    blit.dstOffsets[1].y = (int32_t)eye_h;
     blit.srcOffsets[1].z = blit.dstOffsets[1].z = 1;
     /* blit, not copy: converts the renderer's BGRA to the shared RGBA (and
      * scales for the frame after a bridge reconnect changed the size) */
     p_CmdBlitImage(cb, eye_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, img[idx],
                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
                    VK_FILTER_LINEAR);
+    if (hud_image) { /* window-sized, below the eyes */
+        barrier(cb, hud_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_QUEUE_FAMILY_IGNORED,
+                VK_QUEUE_FAMILY_IGNORED, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                VK_ACCESS_TRANSFER_READ_BIT,
+                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT);
+        blit.srcOffsets[1].x = blit.dstOffsets[1].x = (int32_t)hud_w;
+        blit.srcOffsets[1].y = (int32_t)hud_h;
+        blit.dstOffsets[0].y = (int32_t)eye_h;
+        blit.dstOffsets[1].y = (int32_t)(eye_h + hud_h);
+        p_CmdBlitImage(cb, hud_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
+                       VK_FILTER_NEAREST);
+    }
     /* hand the image to the bridge (another process = external queue) */
     barrier(cb, img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
             VK_IMAGE_LAYOUT_GENERAL, g_family, VK_QUEUE_FAMILY_EXTERNAL,
@@ -382,7 +423,10 @@ void vkx_frame_end(VkCommandBuffer cb, VkImage swap_image, VkFormat format,
     memcpy(pend_eq, frame_eq, sizeof(pend_eq));
     memcpy(pend_ep, frame_ep, sizeof(pend_ep));
     memcpy(pend_tan, frame_tan, sizeof(pend_tan));
+    pend_hud = hud_image != VK_NULL_HANDLE;
 }
+
+int vkx_hud(void) { return shm != NULL; }
 
 /* Eye views for the renderer: eye i's frustum and the transform from the
  * game's (head) eye space into eye i's, i.e. the inverse of the eye's pose
@@ -391,10 +435,10 @@ int vkx_eyes(VkExtent2D *eye_extent, vkx_eye_t eyes[2])
 {
     int e, r, c;
 
-    if (!shm || !frame_pose_valid || img_w < 2)
+    if (!shm || !frame_pose_valid || !eye_w)
         return 0;
-    eye_extent->width = img_w / 2;
-    eye_extent->height = img_h;
+    eye_extent->width = eye_w;
+    eye_extent->height = eye_h;
     for (e = 0; e < 2; e++) {
         const float *q = frame_eq[e], *t = frame_ep[e];
         float x = q[0], y = q[1], z = q[2], w = q[3], m[3][3];
@@ -423,7 +467,8 @@ static float rad2deg(float r) { return r * (180.0f / (float)M_PI); }
 void vkx_view(float *p)
 {
     struct vkvr_shm *s = shm;
-    float q[4], pos[3], eq[2][4], ep[2][3], tan[2][4];
+    float q[4], pos[3], eq[2][4], ep[2][3], tan[2][4], mv[2], tn[2];
+    uint32_t buttons;
     float yaw, pitch, roll, sy, cy, sp, cp, sr, cr, body, dx, dy, dz, fwd, right;
     uint32_t seq;
 
@@ -436,6 +481,9 @@ void vkx_view(float *p)
         memcpy(eq, s->eye_q, sizeof(eq));
         memcpy(ep, s->eye_p, sizeof(ep));
         memcpy(tan, s->eye_tan, sizeof(tan));
+        memcpy(mv, s->move, sizeof(mv));
+        memcpy(tn, s->turn, sizeof(tn));
+        buttons = s->buttons;
     } while ((seq & 1) || seq != __atomic_load_n(&s->pose_seq, __ATOMIC_ACQUIRE));
 
     /* OpenXR LOCAL space: -Z forward, +Y up, +X right (x,y,z,w quaternion) */
@@ -444,6 +492,22 @@ void vkx_view(float *p)
     pitch = asinf(fmaxf(-1.0f, fminf(1.0f, 2.0f * (q[3] * q[0] - q[1] * q[2]))));
     roll = atan2f(2.0f * (q[3] * q[2] + q[0] * q[1]),
                   1.0f - 2.0f * (q[0] * q[0] + q[2] * q[2]));
+    if ((buttons & VKVR_BTN_RECENTER) && !(ctl_buttons & VKVR_BTN_RECENTER))
+        yaw0_set = 0; /* where the head is now becomes the body's forward */
+    memcpy(ctl_move, mv, sizeof(ctl_move));
+    ctl_buttons = buttons;
+    /* right stick turns the body */
+    if (s->smooth_turn) {
+        if (fabsf(tn[0]) > 0.15f)
+            turn_yaw -= tn[0] * 120.0f * p[15];
+    } else if (!turn_latched && fabsf(tn[0]) > 0.7f) {
+        turn_yaw -= tn[0] > 0 ? 45.0f : -45.0f;
+        turn_latched = 1;
+    } else if (fabsf(tn[0]) < 0.3f) {
+        turn_latched = 0;
+    }
+    turn_yaw = fmodf(turn_yaw, 360.0f);
+    p[4] += turn_yaw;
     if (!yaw0_set) {
         yaw0 = yaw; /* the first pose faces where the player faces */
         memcpy(pos0, pos, sizeof(pos0));
@@ -490,4 +554,51 @@ void vkx_view(float *p)
     memcpy(frame_ep, ep, sizeof(frame_ep));
     memcpy(frame_tan, tan, sizeof(frame_tan));
     frame_pose_valid = 1;
+    memcpy(vr_angles, p + 3, sizeof(vr_angles));
+    vr_angles_valid = 1;
+}
+
+/* HL SDK usercmd_t offsets and IN_* button bits */
+#define UC_VIEWANGLES 4
+#define UC_FORWARDMOVE 16
+#define UC_SIDEMOVE 20
+#define UC_BUTTONS 30
+#define UC_IMPULSE 32
+#define STICK_SPEED 400.0f /* cl_forwardspeed; the server clamps to maxspeed */
+
+void vkx_create_move(float frametime, void *cmd, int active)
+{
+    static const struct { uint32_t vr; uint16_t in; } map[] = {
+        {VKVR_BTN_ATTACK, 1 << 0},   {VKVR_BTN_JUMP, 1 << 1},
+        {VKVR_BTN_DUCK, 1 << 2},     {VKVR_BTN_USE, 1 << 5},
+        {VKVR_BTN_ATTACK2, 1 << 11}, {VKVR_BTN_RELOAD, 1 << 13},
+    };
+    unsigned char *c = cmd;
+    float f;
+    uint16_t in;
+    unsigned i;
+
+    (void)frametime;
+    if (!shm || !vr_angles_valid || !active)
+        return;
+    memcpy(c + UC_VIEWANGLES, vr_angles, sizeof(vr_angles)); /* aim with the head */
+    if (fabsf(ctl_move[1]) > 0.15f) {
+        memcpy(&f, c + UC_FORWARDMOVE, 4);
+        f += ctl_move[1] * STICK_SPEED;
+        memcpy(c + UC_FORWARDMOVE, &f, 4);
+    }
+    if (fabsf(ctl_move[0]) > 0.15f) {
+        memcpy(&f, c + UC_SIDEMOVE, 4);
+        f += ctl_move[0] * STICK_SPEED;
+        memcpy(c + UC_SIDEMOVE, &f, 4);
+    }
+    memcpy(&in, c + UC_BUTTONS, 2);
+    for (i = 0; i < sizeof(map) / sizeof(map[0]); i++)
+        if (ctl_buttons & map[i].vr)
+            in |= map[i].in;
+    memcpy(c + UC_BUTTONS, &in, 2);
+    if ((ctl_buttons & VKVR_BTN_FLASHLIGHT) &&
+        !(ctl_prev_buttons & VKVR_BTN_FLASHLIGHT) && !c[UC_IMPULSE])
+        c[UC_IMPULSE] = 100; /* flashlight toggle */
+    ctl_prev_buttons = ctl_buttons;
 }

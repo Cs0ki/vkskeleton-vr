@@ -82,7 +82,7 @@ This project is kept separate from the renderer
 | M1 ✅ | `vkvr-bridge` (64-bit): OpenXR session, test pattern in both eyes, logs head pose | Done: Quest 3 on WiVRn 26.9, session reaches FOCUSED, 6DoF pose logged, clean exit |
 | M2 ✅ | Shared eye images + pose IPC; game renders its normal (mono) view into both eyes with 3DoF head look | Done: world turns with the head on the Quest 3 (GUI baked into the image) |
 | M3 ✅ | Stereo replay with per-eye matrices + 6DoF head position | Done: stereo depth and head movement work on the Quest 3 |
-| M4 | HUD quad layer, controller locomotion, turning, buttons | Playable with Quest controllers |
+| M4 🧪 | HUD quad layer, controller locomotion, turning, buttons | Playable with Quest controllers |
 | M5 | Comfort/polish: recentre, IPD/scale settings, vignette, frame pacing | — |
 
 ## Prerequisites on this machine (installed by the user)

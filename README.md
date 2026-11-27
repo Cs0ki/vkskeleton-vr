@@ -13,10 +13,24 @@ in a separate 64-bit helper process that shares eye images and head poses with
 the game. See [docs/DESIGN.md](docs/DESIGN.md) for the architecture and the
 milestone plan.
 
-> **Status:** milestone 3 (works on Quest 3) — stereo rendering with the headset's
-> per-eye view, and 6DoF head tracking (lean and crouch move the camera; the
-> player itself does not move). The HUD/menus are still drawn flat into each
-> eye (M4 moves them to a panel).
+> **Status:** milestone 4 (in testing) — stereo, 6DoF head tracking (lean and
+> crouch move the camera; the player itself does not move), the HUD/menus on
+> a panel in front of you, and Touch controller controls. You aim with your
+> head (the crosshair is the centre of the panel).
+
+| Control | Action |
+|---|---|
+| Left stick | walk |
+| Right stick left/right | turn (snap 45°; `VKVR_SMOOTH_TURN=1` for smooth) |
+| Right stick click | recentre (forward = where you look now) |
+| Right trigger / left trigger | attack / secondary attack |
+| A / B | jump / duck |
+| X / Y | use / reload |
+| Left grip | flashlight |
+
+Weapon selection and the menu stay on keyboard/mouse for now.
+`VKVR_HUD_DIST` (metres, default 1.4) and `VKVR_HUD_WIDTH` (default 1.6)
+place the panel.
 
 Tips: set the game's FOV to ~110–120 (`default_fov 115`) so the engine does
 not cull what the eyes see at the edges. `VKVR_RES_SCALE=0.75 ./play_vr.sh`

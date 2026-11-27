@@ -1,5 +1,5 @@
 /*
- * vkvr-bridge — 64-bit OpenXR side of vkskeleton-vr (milestone 3).
+ * vkvr-bridge — 64-bit OpenXR side of vkskeleton-vr (milestone 4).
  *
  * Runs the OpenXR session (WiVRn / any runtime with XR_KHR_vulkan_enable2),
  * publishes the head pose to the game and shows the game's frames in the
@@ -9,7 +9,10 @@
  * Stereo: the game renders both eyes side by side at the runtime's
  * recommended per-eye size (times VKVR_RES_SCALE, default 1); each eye is
  * shown at the pose and field of view it was rendered with (the runtime
- * reprojects to the current head pose).
+ * reprojects to the current head pose).  The HUD/menus come as a separate
+ * image, shown as a head-locked panel (VKVR_HUD_DIST metres away,
+ * VKVR_HUD_WIDTH metres wide).  Touch controller input goes to the game
+ * through the shm.
  *
  *   ./build/vkvr-bridge        start before the game; Ctrl-C to quit
  */
@@ -84,8 +87,28 @@ static int session_running;
 static int listen_fd = -1, client_fd = -1;
 static struct vkvr_shm *shm;
 static int shm_fd = -1;
-static uint32_t game_w, game_h;   /* frame image: both eyes */
-static uint32_t eye_w, eye_h;
+static uint32_t game_w, game_h;   /* frame image: both eyes + HUD */
+static uint32_t eye_w, eye_h, hud_w, hud_h;
+static XrSwapchain hud_swapchain = XR_NULL_HANDLE;
+static uint32_t hud_count;
+static XrSwapchainImageVulkan2KHR hud_images[MAX_IMAGES];
+static float hud_dist = 1.4f, hud_width = 1.6f;
+static int hud_shown;              /* the frame being shown has a HUD */
+
+/* controller actions */
+static XrActionSet action_set;
+static XrAction act_move, act_turn;
+static struct { const char *name, *path; uint32_t bit; XrAction a; } btn[] = {
+    {"attack", "/user/hand/right/input/trigger/value", VKVR_BTN_ATTACK, 0},
+    {"attack2", "/user/hand/left/input/trigger/value", VKVR_BTN_ATTACK2, 0},
+    {"jump", "/user/hand/right/input/a/click", VKVR_BTN_JUMP, 0},
+    {"duck", "/user/hand/right/input/b/click", VKVR_BTN_DUCK, 0},
+    {"use", "/user/hand/left/input/x/click", VKVR_BTN_USE, 0},
+    {"reload", "/user/hand/left/input/y/click", VKVR_BTN_RELOAD, 0},
+    {"flashlight", "/user/hand/left/input/squeeze/value", VKVR_BTN_FLASHLIGHT, 0},
+    {"recenter", "/user/hand/right/input/thumbstick/click", VKVR_BTN_RECENTER, 0},
+};
+#define NBTN (sizeof(btn) / sizeof(btn[0]))
 static VkImage frame_img[VKVR_IMAGES];
 static VkDeviceMemory frame_mem[VKVR_IMAGES];
 static XrSwapchain swapchain = XR_NULL_HANDLE;
@@ -210,6 +233,57 @@ static void create_vulkan(void)
     VK_CHECK(vkCreateFence(vk_device, &fci, NULL, &fence));
 }
 
+static XrAction make_action(const char *name, XrActionType type)
+{
+    XrActionCreateInfo ci = {XR_TYPE_ACTION_CREATE_INFO};
+    XrAction a;
+    strcpy(ci.actionName, name);
+    strcpy(ci.localizedActionName, name);
+    ci.actionType = type;
+    XR_CHECK(xrCreateAction(action_set, &ci, &a));
+    return a;
+}
+
+static XrPath path(const char *str)
+{
+    XrPath p;
+    XR_CHECK(xrStringToPath(instance, str, &p));
+    return p;
+}
+
+/* Touch controller bindings: left stick moves, right stick turns, see btn[]. */
+static void create_actions(void)
+{
+    XrActionSetCreateInfo asci = {XR_TYPE_ACTION_SET_CREATE_INFO};
+    XrInteractionProfileSuggestedBinding sb = {
+        XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
+    XrActionSuggestedBinding b[2 + NBTN];
+    XrSessionActionSetsAttachInfo ai = {XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
+    uint32_t i;
+
+    strcpy(asci.actionSetName, "gameplay");
+    strcpy(asci.localizedActionSetName, "Gameplay");
+    XR_CHECK(xrCreateActionSet(instance, &asci, &action_set));
+    act_move = make_action("move", XR_ACTION_TYPE_VECTOR2F_INPUT);
+    act_turn = make_action("turn", XR_ACTION_TYPE_VECTOR2F_INPUT);
+    b[0].action = act_move;
+    b[0].binding = path("/user/hand/left/input/thumbstick");
+    b[1].action = act_turn;
+    b[1].binding = path("/user/hand/right/input/thumbstick");
+    for (i = 0; i < NBTN; i++) {
+        btn[i].a = make_action(btn[i].name, XR_ACTION_TYPE_BOOLEAN_INPUT);
+        b[2 + i].action = btn[i].a;
+        b[2 + i].binding = path(btn[i].path);
+    }
+    sb.interactionProfile = path("/interaction_profiles/oculus/touch_controller");
+    sb.countSuggestedBindings = 2 + NBTN;
+    sb.suggestedBindings = b;
+    XR_CHECK(xrSuggestInteractionProfileBindings(instance, &sb));
+    ai.countActionSets = 1;
+    ai.actionSets = &action_set;
+    XR_CHECK(xrAttachSessionActionSets(session, &ai));
+}
+
 /* Per-eye render size: the runtime's recommendation, scaled. */
 static void choose_eye_size(void)
 {
@@ -299,6 +373,11 @@ static void disconnect_game(void)
         xrDestroySwapchain(swapchain);
         swapchain = XR_NULL_HANDLE;
     }
+    if (hud_swapchain != XR_NULL_HANDLE) {
+        xrDestroySwapchain(hud_swapchain);
+        hud_swapchain = XR_NULL_HANDLE;
+    }
+    hud_shown = 0;
     for (i = 0; i < VKVR_IMAGES; i++) {
         if (frame_img[i])
             vkDestroyImage(vk_device, frame_img[i], NULL);
@@ -344,8 +423,8 @@ static int create_game_swapchain(void)
                      XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
     sci.format = swap_format;
     sci.sampleCount = 1;
-    sci.width = game_w;
-    sci.height = game_h;
+    sci.width = 2 * eye_w;
+    sci.height = eye_h;
     sci.faceCount = 1;
     sci.arraySize = 1;
     sci.mipCount = 1;
@@ -354,6 +433,13 @@ static int create_game_swapchain(void)
         swap_images[i].type = XR_TYPE_SWAPCHAIN_IMAGE_VULKAN2_KHR;
     XR_CHECK(xrEnumerateSwapchainImages(swapchain, MAX_IMAGES, &swap_count,
                                         (XrSwapchainImageBaseHeader *)swap_images));
+    sci.width = hud_w;
+    sci.height = hud_h;
+    XR_CHECK(xrCreateSwapchain(session, &sci, &hud_swapchain));
+    for (i = 0; i < MAX_IMAGES; i++)
+        hud_images[i].type = XR_TYPE_SWAPCHAIN_IMAGE_VULKAN2_KHR;
+    XR_CHECK(xrEnumerateSwapchainImages(hud_swapchain, MAX_IMAGES, &hud_count,
+                                        (XrSwapchainImageBaseHeader *)hud_images));
     return 1;
 }
 
@@ -381,6 +467,7 @@ static int send_setup(void)
     shm->magic = VKVR_MAGIC;
     shm->version = VKVR_VERSION;
     shm->in_use = VKVR_NONE;
+    shm->smooth_turn = getenv("VKVR_SMOOTH_TURN") && *getenv("VKVR_SMOOTH_TURN") == '1';
     shm->latest = VKVR_NONE;
     fds[0] = shm_fd;
 
@@ -430,6 +517,10 @@ static int send_setup(void)
     su.version = VKVR_VERSION;
     su.width = game_w;
     su.height = game_h;
+    su.eye_w = eye_w;
+    su.eye_h = eye_h;
+    su.hud_w = hud_w;
+    su.hud_h = hud_h;
     su.format = VK_FORMAT_R8G8B8A8_UNORM;
     su.image_count = VKVR_IMAGES;
     memcpy(su.device_uuid, idp.deviceUUID, 16);
@@ -473,14 +564,23 @@ static void poll_game(void)
             disconnect_game();
             return;
         }
-        game_w = 2 * eye_w;
-        game_h = eye_h;
+        hud_w = hello.width;
+        hud_h = hello.height;
+        game_w = 2 * eye_w > hud_w ? 2 * eye_w : hud_w;
+        game_h = eye_h + hud_h;
+        if (game_w > 8192 || game_h > 8192) {
+            fprintf(stderr, "vkvr-bridge: frame %ux%u too large; lower "
+                    "VKVR_RES_SCALE or the game resolution\n", game_w, game_h);
+            disconnect_game();
+            return;
+        }
         if (!create_game_swapchain() || !send_setup()) {
             disconnect_game();
             return;
         }
         fcntl(client_fd, F_SETFL, O_NONBLOCK);
-        printf("game connected: %ux%u\n", game_w, game_h);
+        printf("game connected: eyes %ux%u, HUD %ux%u\n", 2 * eye_w, eye_h,
+               hud_w, hud_h);
         fflush(stdout);
         return;
     }
@@ -510,7 +610,36 @@ static void write_pose(XrTime time)
     vli.space = view_space;
     if (XR_FAILED(xrLocateViews(session, &vli, &vs, 2, &n, v)) || n != 2)
         return;
-    __atomic_add_fetch(&shm->pose_seq, 1, __ATOMIC_ACQ_REL);
+    {
+        XrActiveActionSet as = {action_set, XR_NULL_PATH};
+        XrActionsSyncInfo si = {XR_TYPE_ACTIONS_SYNC_INFO};
+        XrActionStateGetInfo gi = {XR_TYPE_ACTION_STATE_GET_INFO};
+        XrActionStateVector2f v2 = {XR_TYPE_ACTION_STATE_VECTOR2F};
+        XrActionStateBoolean bs = {XR_TYPE_ACTION_STATE_BOOLEAN};
+        uint32_t i, buttons = 0;
+        float mv[2] = {0, 0}, tn[2] = {0, 0};
+
+        si.countActiveActionSets = 1;
+        si.activeActionSets = &as;
+        if (xrSyncActions(session, &si) == XR_SUCCESS) { /* not when unfocused */
+            gi.action = act_move;
+            if (XR_SUCCEEDED(xrGetActionStateVector2f(session, &gi, &v2)) && v2.isActive)
+                mv[0] = v2.currentState.x, mv[1] = v2.currentState.y;
+            gi.action = act_turn;
+            if (XR_SUCCEEDED(xrGetActionStateVector2f(session, &gi, &v2)) && v2.isActive)
+                tn[0] = v2.currentState.x, tn[1] = v2.currentState.y;
+            for (i = 0; i < NBTN; i++) {
+                gi.action = btn[i].a;
+                if (XR_SUCCEEDED(xrGetActionStateBoolean(session, &gi, &bs)) &&
+                    bs.isActive && bs.currentState)
+                    buttons |= btn[i].bit;
+            }
+        }
+        __atomic_add_fetch(&shm->pose_seq, 1, __ATOMIC_ACQ_REL);
+        memcpy(shm->move, mv, sizeof(mv));
+        memcpy(shm->turn, tn, sizeof(tn));
+        shm->buttons = buttons;
+    }
     for (e = 0; e < 2; e++) {
         shm->eye_q[e][0] = v[e].pose.orientation.x;
         shm->eye_q[e][1] = v[e].pose.orientation.y;
@@ -566,6 +695,7 @@ static int copy_latest_frame(XrPosef pose[2], XrFovf fov[2])
     VkImageCopy region = {0};
     uint32_t latest, seq, idx;
     float q[4], p[3], eq[2][4], ep[2][3], tan[2][4];
+    uint32_t has_hud = 0, hidx = 0;
     int e;
 
     if (!shm || swapchain == XR_NULL_HANDLE)
@@ -584,11 +714,16 @@ static int copy_latest_frame(XrPosef pose[2], XrFovf fov[2])
         memcpy(eq, shm->frame_eye_q, sizeof(eq));
         memcpy(ep, shm->frame_eye_p, sizeof(ep));
         memcpy(tan, shm->frame_eye_tan, sizeof(tan));
+        has_hud = shm->frame_has_hud;
     } while ((seq & 1) || seq != __atomic_load_n(&shm->frame_seq, __ATOMIC_ACQUIRE));
 
     XR_CHECK(xrAcquireSwapchainImage(swapchain, &ai, &idx));
     wi.timeout = XR_INFINITE_DURATION;
     XR_CHECK(xrWaitSwapchainImage(swapchain, &wi));
+    if (has_hud) {
+        XR_CHECK(xrAcquireSwapchainImage(hud_swapchain, &ai, &hidx));
+        XR_CHECK(xrWaitSwapchainImage(hud_swapchain, &wi));
+    }
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     VK_CHECK(vkResetCommandBuffer(cmd, 0));
     VK_CHECK(vkBeginCommandBuffer(cmd, &bi));
@@ -604,8 +739,8 @@ static int copy_latest_frame(XrPosef pose[2], XrFovf fov[2])
     region.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     region.srcSubresource.layerCount = 1;
     region.dstSubresource = region.srcSubresource;
-    region.extent.width = game_w;
-    region.extent.height = game_h;
+    region.extent.width = 2 * eye_w;
+    region.extent.height = eye_h;
     region.extent.depth = 1;
     vkCmdCopyImage(cmd, frame_img[latest], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                    swap_images[idx].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
@@ -615,6 +750,23 @@ static int copy_latest_frame(XrPosef pose[2], XrFovf fov[2])
             VK_QUEUE_FAMILY_IGNORED, VK_ACCESS_TRANSFER_WRITE_BIT,
             VK_ACCESS_COLOR_ATTACHMENT_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+    if (has_hud) {
+        barrier(hud_images[hidx].image, VK_IMAGE_LAYOUT_UNDEFINED,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_QUEUE_FAMILY_IGNORED,
+                VK_QUEUE_FAMILY_IGNORED, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        region.srcOffset.y = (int32_t)eye_h;
+        region.extent.width = hud_w;
+        region.extent.height = hud_h;
+        vkCmdCopyImage(cmd, frame_img[latest], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       hud_images[hidx].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                       1, &region);
+        barrier(hud_images[hidx].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_QUEUE_FAMILY_IGNORED,
+                VK_QUEUE_FAMILY_IGNORED, VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_ACCESS_COLOR_ATTACHMENT_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+    }
     VK_CHECK(vkEndCommandBuffer(cmd));
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
@@ -623,6 +775,9 @@ static int copy_latest_frame(XrPosef pose[2], XrFovf fov[2])
     VK_CHECK(vkWaitForFences(vk_device, 1, &fence, VK_TRUE, UINT64_MAX));
     __atomic_store_n(&shm->in_use, VKVR_NONE, __ATOMIC_RELEASE);
     XR_CHECK(xrReleaseSwapchainImage(swapchain, &ri));
+    if (has_hud)
+        XR_CHECK(xrReleaseSwapchainImage(hud_swapchain, &ri));
+    hud_shown = (int)has_hud;
 
     /* eye pose = head pose * eye pose relative to the head */
     for (e = 0; e < 2; e++) {
@@ -695,7 +850,8 @@ static void frame(void)
         {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW},
         {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
     XrCompositionLayerProjection layer = {XR_TYPE_COMPOSITION_LAYER_PROJECTION};
-    const XrCompositionLayerBaseHeader *layers[1];
+    XrCompositionLayerQuad quad = {XR_TYPE_COMPOSITION_LAYER_QUAD};
+    const XrCompositionLayerBaseHeader *layers[2];
     XrPosef pose[2];
     XrFovf fov[2];
     int e;
@@ -719,6 +875,20 @@ static void frame(void)
         layer.views = pv;
         layers[0] = (const XrCompositionLayerBaseHeader *)&layer;
         fei.layerCount = 1;
+        if (hud_shown) {
+            /* head-locked panel; premultiplied alpha over the world */
+            quad.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+            quad.space = view_space;
+            quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+            quad.subImage.swapchain = hud_swapchain;
+            quad.subImage.imageRect.extent.width = (int32_t)hud_w;
+            quad.subImage.imageRect.extent.height = (int32_t)hud_h;
+            quad.pose.orientation.w = 1.0f;
+            quad.pose.position.z = -hud_dist;
+            quad.size.width = hud_width;
+            quad.size.height = hud_width * (float)hud_h / (float)hud_w;
+            layers[fei.layerCount++] = (const XrCompositionLayerBaseHeader *)&quad;
+        }
         fei.layers = layers;
     }
     XR_CHECK(xrEndFrame(session, &fei));
@@ -732,7 +902,13 @@ int main(void)
     create_instance();
     create_vulkan();
     create_session();
+    create_actions();
     choose_eye_size();
+    {
+        const char *d = getenv("VKVR_HUD_DIST"), *w = getenv("VKVR_HUD_WIDTH");
+        if (d && strtof(d, NULL) > 0.2f) hud_dist = strtof(d, NULL);
+        if (w && strtof(w, NULL) > 0.1f) hud_width = strtof(w, NULL);
+    }
     open_socket();
     fflush(stdout);
 
