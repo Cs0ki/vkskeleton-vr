@@ -3,11 +3,15 @@
  * (32-bit, inside vkskeleton-vr.so).  Only 32-bit fields, so the layout is
  * identical in both builds.
  *
- * 1. The game connects to the abstract Unix socket "vkvr-<uid>" (see
- *    vkvr_socket_addr) and sends vkvr_hello.
- * 2. The bridge answers with vkvr_setup plus file descriptors (SCM_RIGHTS):
- *    [0] shared memory (struct vkvr_shm), [1..VKVR_IMAGES] exportable
- *    VkDeviceMemory (OPAQUE_FD, dedicated) for the frame images.
+ * 1. The game connects and sends vkvr_hello.  Linux: the abstract Unix
+ *    socket "vkvr-<uid>".  Windows (MetaHookSv, also under Proton): the
+ *    named pipe \\.\pipe\vkvr (common/vkvr_os.h).
+ * 2. The bridge answers with vkvr_setup plus the handles: [0] shared memory
+ *    (struct vkvr_shm), [1..VKVR_IMAGES] exportable VkDeviceMemory
+ *    (dedicated) for the frame images.  Linux: file descriptors
+ *    (SCM_RIGHTS, OPAQUE_FD).  Windows: NT handles (OPAQUE_WIN32) the
+ *    bridge duplicated into the game process (vkvr_hello.pid); their
+ *    values are in vkvr_setup.handle.
  * 3. Bridge -> game: the current head pose and each eye's pose relative to
  *    the head plus its field of view (pose_seq seqlock).
  *    Game -> bridge: the newest finished frame image (both eyes side by
@@ -20,26 +24,9 @@
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
-#include <stdio.h>
-#include <string.h>
-#include <sys/socket.h>
-#include <sys/un.h>
-#include <unistd.h>
 
-/* Abstract socket (no file): Steam's container gives the game a private
- * /run/user/<uid>, so a socket file there is invisible to it, but abstract
- * sockets live in the network namespace, which the container shares. */
-static inline socklen_t vkvr_socket_addr(struct sockaddr_un *a)
-{
-    int n;
-    memset(a, 0, sizeof(*a));
-    a->sun_family = AF_UNIX;
-    n = snprintf(a->sun_path + 1, sizeof(a->sun_path) - 1, "vkvr-%u",
-                 (unsigned)getuid());
-    return (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + n);
-}
 #define VKVR_MAGIC 0x52564b56u /* "VKVR" */
-#define VKVR_VERSION 10u
+#define VKVR_VERSION 11u
 #define VKVR_IMAGES 3u
 #define VKVR_NONE 0xffffffffu
 
@@ -91,6 +78,7 @@ struct vkvr_icon {
 struct vkvr_hello {
     uint32_t magic, version;
     uint32_t width, height;     /* game window size = HUD size */
+    uint32_t pid;               /* game process (Windows: handle target) */
 };
 
 struct vkvr_setup {
@@ -103,6 +91,7 @@ struct vkvr_setup {
     uint32_t mem_size[VKVR_IMAGES];
     uint32_t mem_type_index[VKVR_IMAGES];
     uint8_t device_uuid[16];    /* must match the game's physical device */
+    uint32_t handle[1 + VKVR_IMAGES]; /* Windows: shm, images (game's handles) */
 };
 
 struct vkvr_shm {

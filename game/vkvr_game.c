@@ -20,24 +20,31 @@
  * Milestone 5.  Protocol: ../common/vkvr_proto.h
  */
 #define _GNU_SOURCE
+#ifdef _WIN32
+#include "../common/vkvr_os.h"   /* windows.h before vulkan_win32.h */
+#include <vulkan/vulkan.h>
+#include <vulkan/vulkan_win32.h>
+#endif
 #include "vkx.h"
 #include "../common/vkvr_proto.h"
+#include "../common/vkvr_os.h"
 #include "vkvr_weapons.h"
 #include "vkvr_hud.h"
 #include "vkvr_hands.h"
 #include "vkvr_mirror.h"
 
-#include <dlfcn.h>
 #include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <dlfcn.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
-#include <time.h>
 #include <unistd.h>
+#endif
 
 static VkPhysicalDevice g_physdev;
 static VkDevice g_device;
@@ -52,8 +59,12 @@ static PFN_vkCmdBlitImage p_CmdBlitImage;
 static PFN_vkGetFenceStatus p_GetFenceStatus;
 static PFN_vkGetPhysicalDeviceProperties2 p_GetPhysicalDeviceProperties2;
 
-/* connection (render side) */
+/* connection (render side): Linux socket fd, or Windows pipe handle */
+#ifdef _WIN32
+static HANDLE conn = INVALID_HANDLE_VALUE;
+#else
 static int sock_fd = -1;
+#endif
 static struct vkvr_shm *shm;
 static uint32_t img_w, img_h, eye_w, eye_h, hud_w, hud_h;
 static VkImage img[VKVR_IMAGES];
@@ -120,19 +131,51 @@ static void return_angles(float *p);
 
 static void vlog(const char *msg) { fprintf(stderr, "vkvr: %s\n", msg); }
 
+#ifdef _WIN32
+#define EXT_MEMORY_HANDLE_TYPE VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT
+#else
+#define EXT_MEMORY_HANDLE_TYPE VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
+#endif
+
 const char *const *vkx_device_extensions(void)
 {
+#ifdef _WIN32
+    static const char *exts[] = {VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME, NULL};
+#else
     static const char *exts[] = {VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME, NULL};
+#endif
     return exts;
 }
+
+#ifdef _WIN32
+/* No stderr in a Windows game: the module's messages go to
+ * %TEMP%\vkvr-game.log (next to the renderer's vkskeleton.log). */
+__attribute__((constructor)) static void vkvr_win_log(void)
+{
+    char path[MAX_PATH];
+    DWORD n = GetTempPathA(sizeof(path) - 16, path);
+    if (n && n < sizeof(path) - 16) {
+        strcat(path, "vkvr-game.log");
+        if (freopen(path, "w", stderr))
+            setvbuf(stderr, NULL, _IONBF, 0);
+    }
+}
+#endif
 
 void vkx_on_device(VkInstance instance, VkPhysicalDevice physdev,
                    VkDevice device, VkQueue queue, uint32_t queue_family,
                    PFN_vkGetDeviceProcAddr gdpa)
 {
+#ifdef _WIN32
+    HMODULE lib = GetModuleHandleA("vulkan-1.dll"); /* loaded by the renderer */
+    PFN_vkGetInstanceProcAddr gipa =
+        lib ? (PFN_vkGetInstanceProcAddr)(void *)GetProcAddress(lib, "vkGetInstanceProcAddr")
+            : NULL;
+#else
     void *lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_NOLOAD);
     PFN_vkGetInstanceProcAddr gipa =
         lib ? (PFN_vkGetInstanceProcAddr)dlsym(lib, "vkGetInstanceProcAddr") : NULL;
+#endif
 
     (void)queue;
     g_physdev = physdev;
@@ -155,12 +198,7 @@ void vkx_on_device(VkInstance instance, VkPhysicalDevice physdev,
     vlog("module loaded; waiting for vkvr-bridge");
 }
 
-static double now_s(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return ts.tv_sec + ts.tv_nsec * 1e-9;
-}
+static double now_s(void) { return vkvr_now_s(); }
 
 static void free_images(void)
 {
@@ -179,11 +217,19 @@ static void free_images(void)
  * any frame still in flight that references them. */
 static void disconnect(const char *why)
 {
+#ifdef _WIN32
+    if (conn != INVALID_HANDLE_VALUE)
+        CloseHandle(conn);
+    conn = INVALID_HANDLE_VALUE;
+    if (shm)
+        UnmapViewOfFile(shm);
+#else
     if (sock_fd >= 0)
         close(sock_fd);
     sock_fd = -1;
     if (shm)
         munmap(shm, sizeof(*shm));
+#endif
     shm = NULL;
     pend_idx = VKVR_NONE;
     frame_pose_valid = 0;
@@ -202,17 +248,34 @@ static void disconnect(const char *why)
     vlog(why);
 }
 
-static int import_image(uint32_t i, int fd, const struct vkvr_setup *su)
+/* A shared-memory handle received from the bridge: fd or NT handle. */
+#ifdef _WIN32
+typedef HANDLE native_t;
+static void native_close(native_t h) { if (h) CloseHandle(h); }
+#else
+typedef int native_t;
+static void native_close(native_t h) { if (h >= 0) close(h); }
+#endif
+
+/* Import one frame image's memory.  Linux: a successful import takes the
+ * fd.  Windows: importing an NT handle does not, so it is always closed. */
+static int import_image(uint32_t i, native_t h, const struct vkvr_setup *su)
 {
     VkExternalMemoryImageCreateInfo emi = {
         VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO};
     VkImageCreateInfo ici = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+#ifdef _WIN32
+    VkImportMemoryWin32HandleInfoKHR imp = {
+        VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR};
+#else
     VkImportMemoryFdInfoKHR imp = {VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR};
+#endif
     VkMemoryDedicatedAllocateInfo dai = {
         VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
     VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    VkResult r;
 
-    emi.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+    emi.handleTypes = EXT_MEMORY_HANDLE_TYPE;
     ici.pNext = &emi;
     ici.imageType = VK_IMAGE_TYPE_2D;
     ici.format = (VkFormat)su->format;
@@ -225,11 +288,15 @@ static int import_image(uint32_t i, int fd, const struct vkvr_setup *su)
     ici.tiling = VK_IMAGE_TILING_OPTIMAL;
     ici.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (p_CreateImage(g_device, &ici, NULL, &img[i]) != VK_SUCCESS) {
-        close(fd);
+        native_close(h);
         return 0;
     }
-    imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
-    imp.fd = fd;
+    imp.handleType = EXT_MEMORY_HANDLE_TYPE;
+#ifdef _WIN32
+    imp.handle = h;
+#else
+    imp.fd = h;
+#endif
     dai.image = img[i];
     imp.pNext = &dai;
     mai.pNext = &imp;
@@ -237,60 +304,171 @@ static int import_image(uint32_t i, int fd, const struct vkvr_setup *su)
      * is valid here too */
     mai.allocationSize = su->mem_size[i];
     mai.memoryTypeIndex = su->mem_type_index[i];
-    if (p_AllocateMemory(g_device, &mai, NULL, &mem[i]) != VK_SUCCESS) {
-        close(fd); /* ownership only moves on success */
+    r = p_AllocateMemory(g_device, &mai, NULL, &mem[i]);
+#ifdef _WIN32
+    native_close(h);
+#else
+    if (r != VK_SUCCESS)
+        native_close(h); /* ownership only moves on success */
+#endif
+    if (r != VK_SUCCESS) {
+        fprintf(stderr, "vkvr: importing frame image %u failed (%d)\n", i, (int)r);
         return 0;
     }
     return p_BindImageMemory(g_device, img[i], mem[i], 0) == VK_SUCCESS;
 }
 
+#ifdef _WIN32
+/* Under Proton the bridge must run in the game's Wine prefix, so the game
+ * starts it: vkvr-bridge.exe next to this plugin DLL.  A second bridge
+ * exits by itself (the pipe already exists). */
+static HANDLE bridge_proc; /* the bridge this plugin started */
+
+static void spawn_bridge(void)
+{
+    static int warned, exits;
+    char path[MAX_PATH + 32], dir[MAX_PATH], cmd[MAX_PATH + 40];
+    HMODULE self = NULL;
+    STARTUPINFOA si = {sizeof(si)};
+    PROCESS_INFORMATION pi;
+    char *slash;
+
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (LPCSTR)(void *)spawn_bridge, &self) ||
+        !GetModuleFileNameA(self, dir, sizeof(dir)) ||
+        !(slash = strrchr(dir, '\\')))
+        return;
+    slash[1] = '\0';
+    if (bridge_proc) {
+        DWORD code = 0;
+        if (WaitForSingleObject(bridge_proc, 0) == WAIT_TIMEOUT)
+            return; /* still starting (SteamVR can take a while) */
+        GetExitCodeProcess(bridge_proc, &code);
+        CloseHandle(bridge_proc);
+        bridge_proc = NULL;
+        if (exits++ < 3)
+            fprintf(stderr, "vkvr: vkvr-bridge exited (%lu), see %%TEMP%%\\vkvr-bridge.log; "
+                    "is SteamVR running (start it before the game)?\n", code);
+    }
+    snprintf(path, sizeof(path), "%svkvr-bridge.exe", dir);
+    if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) {
+        if (!warned++)
+            fprintf(stderr, "vkvr: %s not found; start vkvr-bridge yourself\n", path);
+        return;
+    }
+    snprintf(cmd, sizeof(cmd), "\"%s\"", path);
+    if (CreateProcessA(path, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, dir,
+                       &si, &pi)) {
+        CloseHandle(pi.hThread);
+        bridge_proc = pi.hProcess;
+        fprintf(stderr, "vkvr: started %s\n", path);
+    } else {
+        fprintf(stderr, "vkvr: starting %s failed (%lu)\n", path, GetLastError());
+    }
+}
+
+/* Read exactly n bytes from the pipe within `timeout` seconds. */
+static int pipe_read(void *buf, DWORD n, double timeout)
+{
+    double until = now_s() + timeout;
+    DWORD avail = 0, got = 0;
+
+    for (;;) {
+        if (!PeekNamedPipe(conn, NULL, 0, NULL, &avail, NULL))
+            return 0;
+        if (avail >= n)
+            return ReadFile(conn, buf, n, &got, NULL) && got == n;
+        if (now_s() > until)
+            return 0;
+        Sleep(5);
+    }
+}
+#endif
+
 static void try_connect(VkExtent2D extent)
 {
-    struct sockaddr_un addr;
-    socklen_t addr_len = vkvr_socket_addr(&addr);
-    struct vkvr_hello hello = {VKVR_MAGIC, VKVR_VERSION, extent.width, extent.height};
+    struct vkvr_hello hello = {VKVR_MAGIC, VKVR_VERSION, extent.width, extent.height, 0};
     struct vkvr_setup su;
-    int fds[1 + VKVR_IMAGES];
-    char cbuf[CMSG_SPACE(sizeof(fds))];
-    struct iovec iov = {&su, sizeof(su)};
-    struct msghdr msg = {0};
-    struct cmsghdr *cm;
-    struct timeval tv = {3, 0};
+    native_t h[1 + VKVR_IMAGES];
     VkPhysicalDeviceIDProperties idp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
     VkPhysicalDeviceProperties2 pp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
-    uint32_t i, nfds;
+    uint32_t i;
     int ok = 1;
 
     next_attempt = now_s() + 2.0;
-    sock_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (sock_fd < 0)
-        return;
-    if (connect(sock_fd, (struct sockaddr *)&addr, addr_len) < 0) {
-        close(sock_fd); /* bridge not running: retry later, silently */
-        sock_fd = -1;
-        return;
+#ifdef _WIN32
+    {
+        static double next_spawn;
+        DWORD wrote = 0;
+
+        hello.pid = (uint32_t)GetCurrentProcessId();
+        conn = CreateFileA(VKVR_PIPE_NAME, GENERIC_READ | GENERIC_WRITE, 0, NULL,
+                           OPEN_EXISTING, 0, NULL);
+        if (conn == INVALID_HANDLE_VALUE) {
+            /* no bridge yet: start one (not too often), retry later */
+            if (GetLastError() == ERROR_FILE_NOT_FOUND && now_s() >= next_spawn) {
+                next_spawn = now_s() + 15.0;
+                spawn_bridge();
+            }
+            return;
+        }
+        if (!WriteFile(conn, &hello, sizeof(hello), &wrote, NULL) ||
+            wrote != sizeof(hello)) {
+            disconnect("bridge handshake failed (send)");
+            return;
+        }
+        if (!pipe_read(&su, sizeof(su), 5.0)) {
+            disconnect("bridge handshake failed (recv)");
+            return;
+        }
+        /* the bridge duplicated these into this process */
+        for (i = 0; i < 1 + VKVR_IMAGES; i++)
+            h[i] = (HANDLE)(uintptr_t)su.handle[i];
     }
-    setsockopt(sock_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    if (send(sock_fd, &hello, sizeof(hello), MSG_NOSIGNAL) != (ssize_t)sizeof(hello)) {
-        disconnect("bridge handshake failed (send)");
-        return;
+#else
+    {
+        struct sockaddr_un addr;
+        socklen_t addr_len = vkvr_socket_addr(&addr);
+        char cbuf[CMSG_SPACE(sizeof(h))];
+        struct iovec iov = {&su, sizeof(su)};
+        struct msghdr msg = {0};
+        struct cmsghdr *cm;
+        struct timeval tv = {3, 0};
+        uint32_t nfds;
+
+        hello.pid = (uint32_t)getpid();
+        sock_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (sock_fd < 0)
+            return;
+        if (connect(sock_fd, (struct sockaddr *)&addr, addr_len) < 0) {
+            close(sock_fd); /* bridge not running: retry later, silently */
+            sock_fd = -1;
+            return;
+        }
+        setsockopt(sock_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        if (send(sock_fd, &hello, sizeof(hello), MSG_NOSIGNAL) != (ssize_t)sizeof(hello)) {
+            disconnect("bridge handshake failed (send)");
+            return;
+        }
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cbuf;
+        msg.msg_controllen = sizeof(cbuf);
+        if (recvmsg(sock_fd, &msg, MSG_WAITALL | MSG_CMSG_CLOEXEC) != (ssize_t)sizeof(su)) {
+            disconnect("bridge handshake failed (recv)");
+            return;
+        }
+        cm = CMSG_FIRSTHDR(&msg);
+        nfds = cm && cm->cmsg_type == SCM_RIGHTS
+                   ? (uint32_t)((cm->cmsg_len - CMSG_LEN(0)) / sizeof(int)) : 0;
+        if (nfds != 1 + VKVR_IMAGES) {
+            disconnect("bridge sent no image handles");
+            return;
+        }
+        memcpy(h, CMSG_DATA(cm), sizeof(h));
     }
-    msg.msg_iov = &iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = cbuf;
-    msg.msg_controllen = sizeof(cbuf);
-    if (recvmsg(sock_fd, &msg, MSG_WAITALL | MSG_CMSG_CLOEXEC) != (ssize_t)sizeof(su)) {
-        disconnect("bridge handshake failed (recv)");
-        return;
-    }
-    cm = CMSG_FIRSTHDR(&msg);
-    nfds = cm && cm->cmsg_type == SCM_RIGHTS
-               ? (uint32_t)((cm->cmsg_len - CMSG_LEN(0)) / sizeof(int)) : 0;
-    if (nfds != 1 + VKVR_IMAGES) {
-        disconnect("bridge sent no image handles");
-        return;
-    }
-    memcpy(fds, CMSG_DATA(cm), sizeof(fds));
+#endif
     if (su.magic != VKVR_MAGIC || su.version != VKVR_VERSION ||
         su.image_count != VKVR_IMAGES || su.width > 8192 || su.height > 8192 ||
         !su.eye_w || !su.eye_h || su.hud_w != extent.width ||
@@ -304,16 +482,26 @@ static void try_connect(VkExtent2D extent)
             ok = 0; /* different GPU: images cannot be shared */
     }
     if (ok) {
-        shm = mmap(NULL, sizeof(*shm), PROT_READ | PROT_WRITE, MAP_SHARED, fds[0], 0);
+#ifdef _WIN32
+        shm = (struct vkvr_shm *)MapViewOfFile(h[0], FILE_MAP_ALL_ACCESS, 0, 0,
+                                                sizeof(*shm));
+        if (!shm || shm->magic != VKVR_MAGIC) {
+            if (shm)
+                UnmapViewOfFile(shm);
+            shm = NULL, ok = 0;
+        }
+#else
+        shm = mmap(NULL, sizeof(*shm), PROT_READ | PROT_WRITE, MAP_SHARED, h[0], 0);
         if (shm == MAP_FAILED || shm->magic != VKVR_MAGIC)
             shm = NULL, ok = 0;
+#endif
     }
-    close(fds[0]);
+    native_close(h[0]); /* the mapping stays valid */
     for (i = 0; i < VKVR_IMAGES; i++) {
         if (ok)
-            ok = import_image(i, fds[1 + i], &su);
+            ok = import_image(i, h[1 + i], &su);
         else
-            close(fds[1 + i]);
+            native_close(h[1 + i]);
     }
     if (!ok) {
         free_images();
@@ -469,6 +657,15 @@ void vkx_frame_end(VkCommandBuffer cb, VkImage swap_image, VkFormat format,
         if (!shm)
             return;
     }
+#ifdef _WIN32
+    {
+        DWORD avail;
+        if (!PeekNamedPipe(conn, NULL, 0, NULL, &avail, NULL)) {
+            disconnect("bridge closed the connection");
+            return;
+        }
+    }
+#else
     {
         char c;
         ssize_t n = recv(sock_fd, &c, 1, MSG_DONTWAIT);
@@ -477,6 +674,7 @@ void vkx_frame_end(VkCommandBuffer cb, VkImage swap_image, VkFormat format,
             return;
         }
     }
+#endif
     if (extent.width != hud_w || extent.height != hud_h) {
         disconnect("window resized; reconnecting to the bridge");
         return;

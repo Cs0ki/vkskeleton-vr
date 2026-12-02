@@ -16,6 +16,7 @@
  */
 #define _GNU_SOURCE
 #include "../common/vkvr_proto.h"
+#include "../common/vkvr_os.h"
 #include "vkvr_hud.h"
 #include "vkvr_weapons.h"
 
@@ -66,12 +67,7 @@ static unsigned char *font_data, font_pal[256 * 3];
 static int font_rowh;
 static struct { int16_t off, w; } font_ci[256];
 
-static double hud_now(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return ts.tv_sec + ts.tv_nsec * 1e-9;
-}
+static double hud_now(void) { return vkvr_now_s(); }
 
 void hud_set_health(int v)
 {

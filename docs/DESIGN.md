@@ -2,9 +2,11 @@
 
 Goal: play Sven Co-op in a VR headset with 6DoF head tracking, built on the
 `vkskeleton` Vulkan renderer. Target setup: Meta Quest over Wi-Fi with
-**WiVRn**, an OpenXR runtime for Linux (SteamVR did not start on the
-development machine). The mod only talks OpenXR, so other runtimes
-(SteamVR + ALVR, Monado) should work as well.
+**WiVRn**, an OpenXR runtime for Linux. The mod only talks OpenXR, so
+SteamVR (native on Linux and Windows; under Proton through `wineopenxr`) and
+Monado work as well. Bindings are suggested for the Touch, Index, Vive, WMR
+and simple controller profiles. If the runtime cannot name the Vulkan device
+(SteamVR's null driver), the bridge falls back to the discrete GPU.
 
 ## The hard constraint: 32-bit game, 64-bit VR runtime
 
@@ -25,10 +27,17 @@ process:
           same GPU (RADV)                              ↓ SteamVR → ALVR → Quest
 ```
 
-- **Image sharing:** the bridge allocates exportable eye images
-  (`VK_KHR_external_memory_fd`, ring of 3 per eye) and passes the file
-  descriptors over a Unix socket (`SCM_RIGHTS`). `vkskeleton` imports them into
-  its own `VkDevice` (device UUIDs must match) and renders into them.
+- **Image sharing:** the bridge allocates exportable frame images (ring of
+  3; both eyes side by side, HUD below) and hands them to the game, which
+  imports them into its own `VkDevice` (device UUIDs must match) and copies
+  each finished frame into one:
+
+  | | Linux | Windows / MetaHookSv (native or Proton) |
+  |---|---|---|
+  | Handshake | abstract Unix socket `vkvr-<uid>` | named pipe `\\.\pipe\vkvr` |
+  | Image memory | `VK_KHR_external_memory_fd`, fds via `SCM_RIGHTS` | `VK_KHR_external_memory_win32` NT handles, `DuplicateHandle`d into the game (pid in the hello) |
+  | Pose/input block | `memfd` + `mmap` | `CreateFileMapping` + `MapViewOfFile` |
+  | Bridge start | `play_vr.sh` | the game plugin (same Wine prefix under Proton) |
 - **Sync:** exported semaphores (`VK_KHR_external_semaphore_fd`) signal "eye
   images ready"; the bridge copies into the OpenXR swapchain images and submits
   the frame. Game frames and headset frames are decoupled: each `xrEndFrame`
@@ -37,7 +46,7 @@ process:
   predicted per-eye poses and FOVs for the next display time, plus controller
   state (thumbsticks, buttons, grip/aim poses), from the bridge to the game.
 
-## Game side (vkskeleton.so)
+## Game side (vkskeleton-vr.so / vkskeleton-vr.dll)
 
 1. **Head-driven view** — the existing `V_CalcRefdef` hook (also used by the
    freecam): view origin = player eye position + HMD position (metres →

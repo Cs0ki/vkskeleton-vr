@@ -1,31 +1,35 @@
 /*
  * vkvr-bridge — 64-bit OpenXR side of vkskeleton-vr (milestone 4).
  *
- * Runs the OpenXR session (WiVRn / any runtime with XR_KHR_vulkan_enable2),
+ * Runs the OpenXR session (SteamVR, WiVRn, any runtime with
+ * XR_KHR_vulkan_enable2; under Proton SteamVR is reached through wineopenxr),
  * publishes the head pose to the game and shows the game's frames in the
- * headset.  The game (32-bit, vkskeleton-vr.so) connects over a Unix socket;
- * see common/vkvr_proto.h.
+ * headset.  The game (32-bit, vkskeleton-vr.so / .dll) connects over a Unix
+ * socket or a named pipe; see common/vkvr_proto.h.
  *
  * Stereo: the game renders both eyes side by side at the runtime's
  * recommended per-eye size (times VKVR_RES_SCALE, default 1); each eye is
  * shown at the pose and field of view it was rendered with (the runtime
  * reprojects to the current head pose).  The HUD/menus come as a separate
  * image, shown as a head-locked panel (VKVR_HUD_DIST metres away,
- * VKVR_HUD_WIDTH metres wide).  Touch controller input goes to the game
- * through the shm.
+ * VKVR_HUD_WIDTH metres wide).  Controller input (Touch, Index, Vive, WMR
+ * and simple-controller bindings) goes to the game through the shm.
  *
  *   ./build/vkvr-bridge        start before the game; Ctrl-C to quit
  */
 #define _GNU_SOURCE
 #define XR_USE_GRAPHICS_API_VULKAN
+#include "../common/vkvr_os.h"
 #include <vulkan/vulkan.h>
+#ifdef _WIN32
+#include <vulkan/vulkan_win32.h>
+#endif
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
 
 #include "../common/vkvr_proto.h"
 
 #include <errno.h>
-#include <fcntl.h>
 #include <math.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -33,16 +37,21 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
-#include <time.h>
 #include <unistd.h>
+#endif
 
 #define MAX_IMAGES 8
 
 static volatile sig_atomic_t quit_requested;
 static void on_signal(int sig) { (void)sig; quit_requested = 1; }
+#ifdef _WIN32
+static BOOL WINAPI on_console(DWORD type) { (void)type; quit_requested = 1; return TRUE; }
+#endif
 
 static void die(const char *fmt, ...)
 {
@@ -80,13 +89,31 @@ static uint32_t vk_queue_family;
 static VkCommandPool cmd_pool;
 static VkCommandBuffer cmd;
 static VkFence fence;
+#ifdef _WIN32
+static PFN_vkGetMemoryWin32HandleKHR p_vkGetMemoryWin32HandleKHR;
+#define EXT_MEMORY_EXTENSION VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME
+#define EXT_MEMORY_HANDLE_TYPE VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT
+#else
 static PFN_vkGetMemoryFdKHR p_vkGetMemoryFdKHR;
+#define EXT_MEMORY_EXTENSION VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME
+#define EXT_MEMORY_HANDLE_TYPE VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
+#endif
 static int session_running;
 
 /* ---- game connection state ---- */
+#ifdef _WIN32
+static HANDLE pipe_h = INVALID_HANDLE_VALUE; /* listening / connected pipe */
+static HANDLE game_proc;                     /* handle target: the game */
+static HANDLE shm_map;
+static int client_on;
+#define CLIENT_ON() client_on
+#else
 static int listen_fd = -1, client_fd = -1;
-static struct vkvr_shm *shm;
 static int shm_fd = -1;
+#define CLIENT_ON() (client_fd >= 0)
+#endif
+static struct vkvr_shm *shm;
+static int headless;               /* VKVR_HEADLESS=1: no OpenXR, see below */
 static uint32_t game_w, game_h;   /* frame image: both eyes + HUD */
 static uint32_t eye_w, eye_h, hud_w, hud_h;
 static XrSwapchain hud_swapchain = XR_NULL_HANDLE;
@@ -187,16 +214,16 @@ static void wheel_snapshot(void)
     if (!n) /* numbered slots */
         memset(wheel_icons, 0, sizeof(wheel_icons));
 }
-static struct { const char *name, *path; uint32_t bit; XrAction a; } btn[] = {
-    {"attack", "/user/hand/right/input/trigger/value", VKVR_BTN_ATTACK, 0},
-    {"attack2", "/user/hand/left/input/trigger/value", VKVR_BTN_ATTACK2, 0},
-    {"jump", "/user/hand/right/input/a/click", VKVR_BTN_JUMP, 0},
-    {"duck", "/user/hand/right/input/b/click", VKVR_BTN_DUCK, 0},
-    {"use", "/user/hand/left/input/x/click", VKVR_BTN_USE, 0},
-    {"reload", "/user/hand/left/input/y/click", VKVR_BTN_RELOAD, 0},
-    {"flashlight", "/user/hand/left/input/squeeze/value", VKVR_BTN_FLASHLIGHT, 0},
-    {"recenter", "/user/hand/right/input/thumbstick/click", VKVR_BTN_RECENTER, 0},
-    {"weapon_wheel", "/user/hand/right/input/squeeze/value", VKVR_BTN_WHEEL, 0},
+static struct { const char *name; uint32_t bit; XrAction a; } btn[] = {
+    {"attack", VKVR_BTN_ATTACK, 0},
+    {"attack2", VKVR_BTN_ATTACK2, 0},
+    {"jump", VKVR_BTN_JUMP, 0},
+    {"duck", VKVR_BTN_DUCK, 0},
+    {"use", VKVR_BTN_USE, 0},
+    {"reload", VKVR_BTN_RELOAD, 0},
+    {"flashlight", VKVR_BTN_FLASHLIGHT, 0},
+    {"recenter", VKVR_BTN_RECENTER, 0},
+    {"weapon_wheel", VKVR_BTN_WHEEL, 0},
 };
 #define NBTN (sizeof(btn) / sizeof(btn[0]))
 static VkImage frame_img[VKVR_IMAGES];
@@ -224,21 +251,37 @@ static void create_instance(void)
     ci.enabledExtensionCount = 1;
     ci.enabledExtensionNames = exts;
     if (XR_FAILED(xrCreateInstance(&ci, &instance)))
-        die("xrCreateInstance failed: is an OpenXR runtime active "
-            "(WiVRn server running)?");
+        die("xrCreateInstance failed: is an OpenXR runtime active (SteamVR "
+            "set as the OpenXR runtime / WiVRn server running)? On Linux, "
+            "XR_RUNTIME_JSON selects one explicitly.");
     xrGetInstanceProperties(instance, &ip);
     printf("runtime: %s\n", ip.runtimeName);
     sgi.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
     if (XR_FAILED(xrGetSystem(instance, &sgi, &system_id)))
-        die("no headset found (is the Quest connected to WiVRn?)");
+        die("no headset found (is it connected and seen by SteamVR / WiVRn?)");
     xrGetSystemProperties(instance, system_id, &sp);
     max_layers = sp.graphicsProperties.maxLayerCount;
     printf("system: %s (max %u layers)\n", sp.systemName, max_layers);
 }
 
+static void load_export_fn(void)
+{
+#ifdef _WIN32
+    p_vkGetMemoryWin32HandleKHR = (PFN_vkGetMemoryWin32HandleKHR)vkGetDeviceProcAddr(
+        vk_device, "vkGetMemoryWin32HandleKHR");
+    if (!p_vkGetMemoryWin32HandleKHR)
+        die("vkGetMemoryWin32HandleKHR unavailable");
+#else
+    p_vkGetMemoryFdKHR =
+        (PFN_vkGetMemoryFdKHR)vkGetDeviceProcAddr(vk_device, "vkGetMemoryFdKHR");
+    if (!p_vkGetMemoryFdKHR)
+        die("vkGetMemoryFdKHR unavailable");
+#endif
+}
+
 static void create_vulkan(void)
 {
-    static const char *dev_exts[] = {VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME};
+    static const char *dev_exts[] = {EXT_MEMORY_EXTENSION};
     PFN_xrGetVulkanGraphicsRequirements2KHR get_reqs;
     PFN_xrCreateVulkanInstanceKHR create_vk_instance;
     PFN_xrGetVulkanGraphicsDevice2KHR get_vk_device;
@@ -283,7 +326,27 @@ static void create_vulkan(void)
         die("vkCreateInstance (via OpenXR) failed (%d)", (int)vr);
     gdgi.systemId = system_id;
     gdgi.vulkanInstance = vk_instance;
-    XR_CHECK(get_vk_device(instance, &gdgi, &vk_physdev));
+    if (XR_FAILED(get_vk_device(instance, &gdgi, &vk_physdev)) || !vk_physdev) {
+        /* SteamVR finds the GPU through the headset's EDID and fails with
+         * its "null" test driver (no display).  Use the discrete GPU then. */
+        VkPhysicalDevice devs[8];
+        VkPhysicalDeviceProperties props;
+        uint32_t ndev = 8, k;
+        VK_CHECK(vkEnumeratePhysicalDevices(vk_instance, &ndev, devs));
+        if (!ndev)
+            die("the runtime named no Vulkan device and there is none");
+        vk_physdev = devs[0];
+        for (k = 0; k < ndev; k++) {
+            vkGetPhysicalDeviceProperties(devs[k], &props);
+            if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
+                vk_physdev = devs[k];
+                break;
+            }
+        }
+        vkGetPhysicalDeviceProperties(vk_physdev, &props);
+        printf("warning: the runtime did not name a Vulkan device; using %s\n",
+               props.deviceName);
+    }
 
     vkGetPhysicalDeviceQueueFamilyProperties(vk_physdev, &nqf, qf);
     vk_queue_family = ~0u;
@@ -309,10 +372,7 @@ static void create_vulkan(void)
     if (vr != VK_SUCCESS)
         die("vkCreateDevice (via OpenXR) failed (%d)", (int)vr);
     vkGetDeviceQueue(vk_device, vk_queue_family, 0, &vk_queue);
-    p_vkGetMemoryFdKHR =
-        (PFN_vkGetMemoryFdKHR)vkGetDeviceProcAddr(vk_device, "vkGetMemoryFdKHR");
-    if (!p_vkGetMemoryFdKHR)
-        die("vkGetMemoryFdKHR unavailable");
+    load_export_fn();
 
     cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     cpci.queueFamilyIndex = vk_queue_family;
@@ -343,39 +403,118 @@ static XrPath path(const char *str)
 }
 
 /* Touch controller bindings: left stick moves, right stick turns, see btn[]. */
+/* Suggested bindings per controller.  Touch is the reference layout (see
+ * README); SteamVR users mostly have Index or Vive wands, which get their
+ * own bindings instead of relying on the runtime's remapping.  Actions are
+ * named: "move", "turn", the btn[] names, "left_aim", "right_aim". */
+struct xr_bind { const char *action, *path; };
+#define L_ "/user/hand/left/input/"
+#define R_ "/user/hand/right/input/"
+#define AIMS {"left_aim", L_ "aim/pose"}, {"right_aim", R_ "aim/pose"}
+static const struct xr_bind bind_touch[] = {
+    {"move", L_ "thumbstick"}, {"turn", R_ "thumbstick"},
+    {"attack", R_ "trigger/value"}, {"attack2", L_ "trigger/value"},
+    {"jump", R_ "a/click"}, {"duck", R_ "b/click"},
+    {"use", L_ "x/click"}, {"reload", L_ "y/click"},
+    {"flashlight", L_ "squeeze/value"}, {"recenter", R_ "thumbstick/click"},
+    {"weapon_wheel", R_ "squeeze/value"}, AIMS,
+};
+static const struct xr_bind bind_index[] = {
+    {"move", L_ "thumbstick"}, {"turn", R_ "thumbstick"},
+    {"attack", R_ "trigger/value"}, {"attack2", L_ "trigger/value"},
+    {"jump", R_ "a/click"}, {"duck", R_ "b/click"},
+    {"use", L_ "a/click"}, {"reload", L_ "b/click"},
+    {"flashlight", L_ "squeeze/value"}, {"recenter", R_ "thumbstick/click"},
+    {"weapon_wheel", R_ "squeeze/value"}, AIMS,
+};
+static const struct xr_bind bind_vive[] = { /* trackpads instead of sticks */
+    {"move", L_ "trackpad"}, {"turn", R_ "trackpad"},
+    {"attack", R_ "trigger/value"}, {"attack2", L_ "trigger/value"},
+    {"jump", R_ "trackpad/click"}, {"duck", R_ "menu/click"},
+    {"use", L_ "trackpad/click"}, {"reload", L_ "menu/click"},
+    {"flashlight", L_ "squeeze/click"}, {"weapon_wheel", R_ "squeeze/click"},
+    AIMS,
+};
+static const struct xr_bind bind_wmr[] = {
+    {"move", L_ "thumbstick"}, {"turn", R_ "thumbstick"},
+    {"attack", R_ "trigger/value"}, {"attack2", L_ "trigger/value"},
+    {"jump", R_ "trackpad/click"}, {"duck", R_ "menu/click"},
+    {"use", L_ "trackpad/click"}, {"reload", L_ "menu/click"},
+    {"flashlight", L_ "squeeze/click"}, {"recenter", R_ "thumbstick/click"},
+    {"weapon_wheel", R_ "squeeze/click"}, AIMS,
+};
+static const struct xr_bind bind_simple[] = {
+    {"attack", R_ "select/click"}, {"attack2", L_ "select/click"},
+    {"use", L_ "menu/click"}, {"weapon_wheel", R_ "menu/click"}, AIMS,
+};
+#undef L_
+#undef R_
+#undef AIMS
+static const struct {
+    const char *profile;
+    const struct xr_bind *b;
+    uint32_t n;
+} xr_profiles[] = {
+#define P_(name, tab) {"/interaction_profiles/" name, tab, sizeof(tab) / sizeof(tab[0])}
+    P_("oculus/touch_controller", bind_touch),
+    P_("valve/index_controller", bind_index),
+    P_("htc/vive_controller", bind_vive),
+    P_("microsoft/motion_controller", bind_wmr),
+    P_("khr/simple_controller", bind_simple),
+#undef P_
+};
+
+static XrAction action_by_name(const char *name)
+{
+    uint32_t i;
+    if (!strcmp(name, "move")) return act_move;
+    if (!strcmp(name, "turn")) return act_turn;
+    if (!strcmp(name, "left_aim")) return act_aim[0];
+    if (!strcmp(name, "right_aim")) return act_aim[1];
+    for (i = 0; i < NBTN; i++)
+        if (!strcmp(name, btn[i].name))
+            return btn[i].a;
+    die("unknown action %s", name);
+    return XR_NULL_HANDLE;
+}
+
 static void create_actions(void)
 {
     XrActionSetCreateInfo asci = {XR_TYPE_ACTION_SET_CREATE_INFO};
-    XrInteractionProfileSuggestedBinding sb = {
-        XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
-    XrActionSuggestedBinding b[4 + NBTN];
     XrSessionActionSetsAttachInfo ai = {XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
-    uint32_t i;
+    uint32_t i, k, accepted = 0;
 
     strcpy(asci.actionSetName, "gameplay");
     strcpy(asci.localizedActionSetName, "Gameplay");
     XR_CHECK(xrCreateActionSet(instance, &asci, &action_set));
     act_move = make_action("move", XR_ACTION_TYPE_VECTOR2F_INPUT);
     act_turn = make_action("turn", XR_ACTION_TYPE_VECTOR2F_INPUT);
-    b[0].action = act_move;
-    b[0].binding = path("/user/hand/left/input/thumbstick");
-    b[1].action = act_turn;
-    b[1].binding = path("/user/hand/right/input/thumbstick");
-    for (i = 0; i < NBTN; i++) {
+    for (i = 0; i < NBTN; i++)
         btn[i].a = make_action(btn[i].name, XR_ACTION_TYPE_BOOLEAN_INPUT);
-        b[2 + i].action = btn[i].a;
-        b[2 + i].binding = path(btn[i].path);
-    }
     act_aim[0] = make_action("left_aim", XR_ACTION_TYPE_POSE_INPUT);
     act_aim[1] = make_action("right_aim", XR_ACTION_TYPE_POSE_INPUT);
-    b[2 + NBTN].action = act_aim[0];
-    b[2 + NBTN].binding = path("/user/hand/left/input/aim/pose");
-    b[3 + NBTN].action = act_aim[1];
-    b[3 + NBTN].binding = path("/user/hand/right/input/aim/pose");
-    sb.interactionProfile = path("/interaction_profiles/oculus/touch_controller");
-    sb.countSuggestedBindings = 4 + NBTN;
-    sb.suggestedBindings = b;
-    XR_CHECK(xrSuggestInteractionProfileBindings(instance, &sb));
+
+    for (k = 0; k < sizeof(xr_profiles) / sizeof(xr_profiles[0]); k++) {
+        XrInteractionProfileSuggestedBinding sb = {
+            XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
+        XrActionSuggestedBinding b[32];
+        XrResult r;
+        uint32_t n = xr_profiles[k].n;
+        for (i = 0; i < n && i < 32; i++) {
+            b[i].action = action_by_name(xr_profiles[k].b[i].action);
+            b[i].binding = path(xr_profiles[k].b[i].path);
+        }
+        sb.interactionProfile = path(xr_profiles[k].profile);
+        sb.countSuggestedBindings = n;
+        sb.suggestedBindings = b;
+        r = xrSuggestInteractionProfileBindings(instance, &sb);
+        if (XR_SUCCEEDED(r))
+            accepted++;
+        else
+            printf("bindings for %s not accepted (%d)\n", xr_profiles[k].profile, (int)r);
+    }
+    if (!accepted)
+        die("the runtime accepted no controller bindings");
     ai.countActionSets = 1;
     ai.actionSets = &action_set;
     XR_CHECK(xrAttachSessionActionSets(session, &ai));
@@ -449,6 +588,19 @@ static uint32_t find_memory(uint32_t bits, VkMemoryPropertyFlags want)
 
 static void open_socket(void)
 {
+#ifdef _WIN32
+    /* PIPE_NOWAIT: ConnectNamedPipe / ReadFile return at once, so the
+     * OpenXR frame loop never blocks on the game.  FIRST_PIPE_INSTANCE:
+     * a second bridge fails here instead of fighting over the game. */
+    pipe_h = CreateNamedPipeA(VKVR_PIPE_NAME,
+                              PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                              PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_NOWAIT,
+                              1, 64 * 1024, 64 * 1024, 0, NULL);
+    if (pipe_h == INVALID_HANDLE_VALUE)
+        die("CreateNamedPipe %s failed (%lu): another vkvr-bridge running?",
+            VKVR_PIPE_NAME, GetLastError());
+    printf("waiting for the game on %s\n", VKVR_PIPE_NAME);
+#else
     struct sockaddr_un addr;
     socklen_t len = vkvr_socket_addr(&addr);
 
@@ -460,17 +612,30 @@ static void open_socket(void)
         die("bind/listen @%s: %s (another vkvr-bridge running?)",
             addr.sun_path + 1, strerror(errno));
     printf("waiting for the game on @%s\n", addr.sun_path + 1);
+#endif
 }
 
 static void disconnect_game(void)
 {
     uint32_t i;
 
+#ifdef _WIN32
+    if (client_on) {
+        DisconnectNamedPipe(pipe_h); /* listen again on the same instance */
+        client_on = 0;
+        printf("game disconnected\n");
+    }
+    if (game_proc) {
+        CloseHandle(game_proc);
+        game_proc = NULL;
+    }
+#else
     if (client_fd >= 0) {
         close(client_fd);
         client_fd = -1;
         printf("game disconnected\n");
     }
+#endif
     vkDeviceWaitIdle(vk_device);
     if (swapchain != XR_NULL_HANDLE) {
         xrDestroySwapchain(swapchain);
@@ -504,14 +669,20 @@ static void disconnect_game(void)
         frame_img[i] = VK_NULL_HANDLE;
         frame_mem[i] = VK_NULL_HANDLE;
     }
-    if (shm) {
+#ifdef _WIN32
+    if (shm)
+        UnmapViewOfFile(shm);
+    if (shm_map)
+        CloseHandle(shm_map);
+    shm_map = NULL;
+#else
+    if (shm)
         munmap(shm, sizeof(*shm));
-        shm = NULL;
-    }
-    if (shm_fd >= 0) {
+    if (shm_fd >= 0)
         close(shm_fd);
-        shm_fd = -1;
-    }
+    shm_fd = -1;
+#endif
+    shm = NULL;
     have_frame = 0;
 }
 
@@ -578,17 +749,36 @@ static int create_game_swapchain(void)
     return 1;
 }
 
+static int headless_prepare(void);
+
+/* Create the shm and the frame images, export them and send vkvr_setup
+ * with the handles: SCM_RIGHTS fds on Linux, NT handles duplicated into the
+ * game process on Windows. */
 static int send_setup(void)
 {
     struct vkvr_setup su = {0};
     VkPhysicalDeviceIDProperties idp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
     VkPhysicalDeviceProperties2 pp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+    uint32_t i;
+    int ok;
+#ifdef _WIN32
+    HANDLE mine[1 + VKVR_IMAGES] = {0};
+
+    shm_map = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0,
+                                 (DWORD)sizeof(*shm), NULL);
+    if (!shm_map)
+        return 0;
+    shm = (struct vkvr_shm *)MapViewOfFile(shm_map, FILE_MAP_ALL_ACCESS, 0, 0,
+                                           sizeof(*shm));
+    if (!shm)
+        return 0;
+    mine[0] = shm_map;
+#else
     int fds[1 + VKVR_IMAGES];
     char cbuf[CMSG_SPACE(sizeof(fds))];
     struct iovec iov = {&su, sizeof(su)};
     struct msghdr msg = {0};
     struct cmsghdr *cm;
-    uint32_t i;
 
     shm_fd = memfd_create("vkvr-shm", MFD_CLOEXEC);
     if (shm_fd < 0 || ftruncate(shm_fd, sizeof(*shm)) < 0)
@@ -598,6 +788,8 @@ static int send_setup(void)
         shm = NULL;
         return 0;
     }
+    fds[0] = shm_fd;
+#endif
     memset(shm, 0, sizeof(*shm));
     shm->magic = VKVR_MAGIC;
     shm->version = VKVR_VERSION;
@@ -610,7 +802,6 @@ static int send_setup(void)
         sscanf(getenv("VKVR_VM_OFFSET"), "%f,%f,%f", &shm->vm_offset[0],
                &shm->vm_offset[1], &shm->vm_offset[2]);
     shm->latest = VKVR_NONE;
-    fds[0] = shm_fd;
 
     for (i = 0; i < VKVR_IMAGES; i++) {
         VkExternalMemoryImageCreateInfo emi = {
@@ -620,9 +811,8 @@ static int send_setup(void)
         VkExportMemoryAllocateInfo emai = {VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO};
         VkMemoryDedicatedAllocateInfo dai = {VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
         VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-        VkMemoryGetFdInfoKHR gfi = {VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR};
 
-        emi.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+        emi.handleTypes = EXT_MEMORY_HANDLE_TYPE;
         ici.pNext = &emi;
         ici.imageType = VK_IMAGE_TYPE_2D;
         ici.format = VK_FORMAT_R8G8B8A8_UNORM;
@@ -636,7 +826,7 @@ static int send_setup(void)
         ici.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
         VK_CHECK(vkCreateImage(vk_device, &ici, NULL, &frame_img[i]));
         vkGetImageMemoryRequirements(vk_device, frame_img[i], &mr);
-        emai.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+        emai.handleTypes = EXT_MEMORY_HANDLE_TYPE;
         dai.image = frame_img[i];
         emai.pNext = &dai;
         mai.pNext = &emai;
@@ -645,9 +835,22 @@ static int send_setup(void)
             find_memory(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         VK_CHECK(vkAllocateMemory(vk_device, &mai, NULL, &frame_mem[i]));
         VK_CHECK(vkBindImageMemory(vk_device, frame_img[i], frame_mem[i], 0));
-        gfi.memory = frame_mem[i];
-        gfi.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
-        VK_CHECK(p_vkGetMemoryFdKHR(vk_device, &gfi, &fds[1 + i]));
+#ifdef _WIN32
+        {
+            VkMemoryGetWin32HandleInfoKHR ghi = {
+                VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR};
+            ghi.memory = frame_mem[i];
+            ghi.handleType = EXT_MEMORY_HANDLE_TYPE;
+            VK_CHECK(p_vkGetMemoryWin32HandleKHR(vk_device, &ghi, &mine[1 + i]));
+        }
+#else
+        {
+            VkMemoryGetFdInfoKHR gfi = {VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR};
+            gfi.memory = frame_mem[i];
+            gfi.handleType = EXT_MEMORY_HANDLE_TYPE;
+            VK_CHECK(p_vkGetMemoryFdKHR(vk_device, &gfi, &fds[1 + i]));
+        }
+#endif
         su.mem_size[i] = (uint32_t)mr.size;
         su.mem_type_index[i] = mai.memoryTypeIndex;
     }
@@ -666,6 +869,25 @@ static int send_setup(void)
     su.image_count = VKVR_IMAGES;
     memcpy(su.device_uuid, idp.deviceUUID, 16);
 
+#ifdef _WIN32
+    ok = 1;
+    for (i = 0; i < 1 + VKVR_IMAGES; i++) {
+        HANDLE theirs = NULL;
+        if (!DuplicateHandle(GetCurrentProcess(), mine[i], game_proc, &theirs, 0,
+                             FALSE, DUPLICATE_SAME_ACCESS)) {
+            fprintf(stderr, "vkvr-bridge: DuplicateHandle into the game failed (%lu)\n",
+                    GetLastError());
+            ok = 0;
+        }
+        su.handle[i] = (uint32_t)(uintptr_t)theirs; /* handles fit in 32 bits */
+        if (i > 0)
+            CloseHandle(mine[i]); /* the memory stays alive while allocated */
+    }
+    if (ok) {
+        DWORD wrote = 0;
+        ok = WriteFile(pipe_h, &su, sizeof(su), &wrote, NULL) && wrote == sizeof(su);
+    }
+#else
     msg.msg_iov = &iov;
     msg.msg_iovlen = 1;
     msg.msg_control = cbuf;
@@ -675,36 +897,69 @@ static int send_setup(void)
     cm->cmsg_type = SCM_RIGHTS;
     cm->cmsg_len = CMSG_LEN(sizeof(fds));
     memcpy(CMSG_DATA(cm), fds, sizeof(fds));
-    i = sendmsg(client_fd, &msg, MSG_NOSIGNAL) == (ssize_t)sizeof(su);
-    for (uint32_t k = 1; k < 1 + VKVR_IMAGES; k++)
-        close(fds[k]); /* the game holds its own copies now */
-    return (int)i;
+    ok = sendmsg(client_fd, &msg, MSG_NOSIGNAL) == (ssize_t)sizeof(su);
+    for (i = 1; i < 1 + VKVR_IMAGES; i++)
+        close(fds[i]); /* the game holds its own copies now */
+#endif
+    return ok;
+}
+
+/* Receive the game's hello once a client is connected (up to 2 s). */
+static int read_hello(struct vkvr_hello *hello)
+{
+#ifdef _WIN32
+    double until = vkvr_now_s() + 2.0;
+    DWORD avail = 0, got = 0;
+    for (;;) {
+        if (!PeekNamedPipe(pipe_h, NULL, 0, NULL, &avail, NULL))
+            return 0;
+        if (avail >= sizeof(*hello))
+            return ReadFile(pipe_h, hello, sizeof(*hello), &got, NULL) &&
+                   got == sizeof(*hello);
+        if (vkvr_now_s() > until)
+            return 0;
+        Sleep(5);
+    }
+#else
+    struct timeval tv = {2, 0};
+    setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    return recv(client_fd, hello, sizeof(*hello), MSG_WAITALL) == (ssize_t)sizeof(*hello);
+#endif
 }
 
 /* Accept the game (non-blocking) and finish the handshake. */
 static void poll_game(void)
 {
     struct vkvr_hello hello;
-    ssize_t n;
 
-    if (client_fd < 0) {
+    if (!CLIENT_ON()) {
+#ifdef _WIN32
+        if (ConnectNamedPipe(pipe_h, NULL) || GetLastError() != ERROR_PIPE_CONNECTED)
+            return; /* still listening (or a stale client went away) */
+        client_on = 1;
+#else
         int fd = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC);
         if (fd < 0)
             return;
         client_fd = fd;
-        /* the hello is sent right after connect; wait for it briefly */
-        {
-            struct timeval tv = {2, 0};
-            setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        }
-        n = recv(client_fd, &hello, sizeof(hello), MSG_WAITALL);
-        if (n != (ssize_t)sizeof(hello) || hello.magic != VKVR_MAGIC ||
+#endif
+        /* the hello is sent right after connect */
+        if (!read_hello(&hello) || hello.magic != VKVR_MAGIC ||
             hello.version != VKVR_VERSION || !hello.width || !hello.height ||
             hello.width > 8192 || hello.height > 8192) {
             fprintf(stderr, "vkvr-bridge: bad hello from game\n");
             disconnect_game();
             return;
         }
+#ifdef _WIN32
+        game_proc = OpenProcess(PROCESS_DUP_HANDLE, FALSE, hello.pid);
+        if (!game_proc) {
+            fprintf(stderr, "vkvr-bridge: OpenProcess(%u) failed (%lu)\n",
+                    hello.pid, GetLastError());
+            disconnect_game();
+            return;
+        }
+#endif
         hud_w = hello.width;
         hud_h = hello.height;
         game_w = 2 * eye_w > hud_w ? 2 * eye_w : hud_w;
@@ -715,22 +970,33 @@ static void poll_game(void)
             disconnect_game();
             return;
         }
-        if (!create_game_swapchain() || !send_setup()) {
+        if (!(headless ? headless_prepare() : create_game_swapchain()) ||
+            !send_setup()) {
             disconnect_game();
             return;
         }
+#ifndef _WIN32
         fcntl(client_fd, F_SETFL, O_NONBLOCK);
-        printf("game connected: eyes %ux%u, HUD %ux%u\n", 2 * eye_w, eye_h,
-               hud_w, hud_h);
+#endif
+        printf("game connected (pid %u): eyes %ux%u, HUD %ux%u\n", hello.pid,
+               2 * eye_w, eye_h, hud_w, hud_h);
         fflush(stdout);
         return;
     }
+#ifdef _WIN32
+    {
+        DWORD avail;
+        if (!PeekNamedPipe(pipe_h, NULL, 0, NULL, &avail, NULL))
+            disconnect_game();
+    }
+#else
     {
         char c;
-        n = recv(client_fd, &c, 1, MSG_DONTWAIT);
+        ssize_t n = recv(client_fd, &c, 1, MSG_DONTWAIT);
         if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK))
             disconnect_game();
     }
+#endif
 }
 
 static void write_pose(XrTime time)
@@ -1426,11 +1692,301 @@ static void frame(void)
     XR_CHECK(xrEndFrame(session, &fei));
 }
 
-int main(void)
+/* ------------------------------------------------------------- headless
+ * VKVR_HEADLESS=1 (or --headless): no OpenXR.  A plain Vulkan device on the
+ * same GPU, a fake headset (both eyes 90 degrees, 64 mm apart, optionally
+ * turning: VKVR_HEADLESS_SPIN degrees/s), and every VKVR_HEADLESS_SAVE
+ * seconds (default 5) the newest game frame is saved as a PPM in
+ * VKVR_HEADLESS_DIR (default: the temp directory).  Tests the whole game <->
+ * bridge path (handshake, shared images, poses, stereo replay, HUD) without
+ * a headset. */
+
+static VkBuffer hl_buf;
+static VkDeviceMemory hl_mem;
+static uint8_t *hl_px;
+static uint32_t hl_saved;
+
+static void create_vulkan_headless(void)
 {
+    static const char *dev_exts[] = {EXT_MEMORY_EXTENSION};
+    VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO};
+    VkInstanceCreateInfo ici = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    VkPhysicalDevice devs[8];
+    uint32_t ndev = 8, i, best = 0;
+    float prio = 1.0f;
+    VkDeviceQueueCreateInfo qci = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+    VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+    VkQueueFamilyProperties qf[16];
+    uint32_t nqf = 16;
+    VkCommandPoolCreateInfo cpci = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    VkCommandBufferAllocateInfo cbai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    VkFenceCreateInfo fci = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkPhysicalDeviceProperties props;
+
+    app.pApplicationName = "vkvr-bridge (headless)";
+    app.apiVersion = VK_API_VERSION_1_1;
+    ici.pApplicationInfo = &app;
+    VK_CHECK(vkCreateInstance(&ici, NULL, &vk_instance));
+    VK_CHECK(vkEnumeratePhysicalDevices(vk_instance, &ndev, devs));
+    if (!ndev)
+        die("no Vulkan device");
+    /* the game renders on the first device that can present; on a
+     * one-GPU machine that is this one (the game checks the UUID) */
+    for (i = 0; i < ndev; i++) {
+        vkGetPhysicalDeviceProperties(devs[i], &props);
+        if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
+            best = i;
+            break;
+        }
+    }
+    vk_physdev = devs[best];
+    vkGetPhysicalDeviceProperties(vk_physdev, &props);
+    printf("headless: GPU %s\n", props.deviceName);
+    vkGetPhysicalDeviceQueueFamilyProperties(vk_physdev, &nqf, qf);
+    vk_queue_family = ~0u;
+    for (i = 0; i < nqf; i++)
+        if (qf[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) {
+            vk_queue_family = i;
+            break;
+        }
+    if (vk_queue_family == ~0u)
+        die("no graphics queue");
+    qci.queueFamilyIndex = vk_queue_family;
+    qci.queueCount = 1;
+    qci.pQueuePriorities = &prio;
+    dci.queueCreateInfoCount = 1;
+    dci.pQueueCreateInfos = &qci;
+    dci.enabledExtensionCount = 1;
+    dci.ppEnabledExtensionNames = dev_exts;
+    VK_CHECK(vkCreateDevice(vk_physdev, &dci, NULL, &vk_device));
+    vkGetDeviceQueue(vk_device, vk_queue_family, 0, &vk_queue);
+    load_export_fn();
+    cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    cpci.queueFamilyIndex = vk_queue_family;
+    VK_CHECK(vkCreateCommandPool(vk_device, &cpci, NULL, &cmd_pool));
+    cbai.commandPool = cmd_pool;
+    cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cbai.commandBufferCount = 1;
+    VK_CHECK(vkAllocateCommandBuffers(vk_device, &cbai, &cmd));
+    VK_CHECK(vkCreateFence(vk_device, &fci, NULL, &fence));
+}
+
+/* Host-visible copy of one whole frame image (eyes + HUD). */
+static int headless_prepare(void)
+{
+    VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    VkMemoryRequirements mr;
+    VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+
+    if (hl_buf) {
+        vkDestroyBuffer(vk_device, hl_buf, NULL);
+        vkFreeMemory(vk_device, hl_mem, NULL);
+        hl_buf = VK_NULL_HANDLE;
+    }
+    bci.size = (VkDeviceSize)game_w * game_h * 4;
+    bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    VK_CHECK(vkCreateBuffer(vk_device, &bci, NULL, &hl_buf));
+    vkGetBufferMemoryRequirements(vk_device, hl_buf, &mr);
+    mai.allocationSize = mr.size;
+    mai.memoryTypeIndex = find_memory(mr.memoryTypeBits,
+                                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    VK_CHECK(vkAllocateMemory(vk_device, &mai, NULL, &hl_mem));
+    VK_CHECK(vkBindBufferMemory(vk_device, hl_buf, hl_mem, 0));
+    VK_CHECK(vkMapMemory(vk_device, hl_mem, 0, VK_WHOLE_SIZE, 0, (void **)&hl_px));
+    return 1;
+}
+
+/* The fake headset: head at the LOCAL origin, turning about +Y. */
+static void headless_pose(double t)
+{
+    static float spin = -1.0f;
+    float yaw;
+    int e;
+
+    if (!shm)
+        return;
+    if (spin < 0.0f) {
+        const char *v = getenv("VKVR_HEADLESS_SPIN");
+        spin = v ? strtof(v, NULL) : 0.0f;
+        if (!(spin >= 0.0f))
+            spin = 0.0f;
+    }
+    yaw = (float)(spin * t * M_PI / 180.0);
+    __atomic_add_fetch(&shm->pose_seq, 1, __ATOMIC_ACQ_REL);
+    memset(shm->move, 0, sizeof(shm->move));
+    memset(shm->turn, 0, sizeof(shm->turn));
+    shm->buttons = 0;
+    shm->hand_valid[0] = shm->hand_valid[1] = 0;
+    for (e = 0; e < 2; e++) {
+        shm->eye_q[e][0] = shm->eye_q[e][1] = shm->eye_q[e][2] = 0.0f;
+        shm->eye_q[e][3] = 1.0f;
+        shm->eye_p[e][0] = e ? 0.032f : -0.032f;
+        shm->eye_p[e][1] = shm->eye_p[e][2] = 0.0f;
+        shm->eye_tan[e][0] = -1.0f; /* left, right, down, up: 90 degrees */
+        shm->eye_tan[e][1] = 1.0f;
+        shm->eye_tan[e][2] = -1.0f;
+        shm->eye_tan[e][3] = 1.0f;
+    }
+    shm->pose_q[0] = shm->pose_q[2] = 0.0f;
+    shm->pose_q[1] = sinf(yaw * 0.5f);
+    shm->pose_q[3] = cosf(yaw * 0.5f);
+    shm->pose_p[0] = shm->pose_p[1] = shm->pose_p[2] = 0.0f;
+    shm->pose_valid = 1;
+    __atomic_add_fetch(&shm->pose_seq, 1, __ATOMIC_ACQ_REL);
+}
+
+/* Copy the newest published frame into hl_px (same claim protocol as
+ * copy_latest_frame).  Returns 1 if there was one. */
+static int headless_copy(void)
+{
+    VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    VkBufferImageCopy region = {0};
+    uint32_t latest;
+
+    if (!shm || !hl_buf)
+        return 0;
+    do {
+        latest = __atomic_load_n(&shm->latest, __ATOMIC_ACQUIRE);
+        if (latest >= VKVR_IMAGES)
+            return 0;
+        __atomic_store_n(&shm->in_use, latest, __ATOMIC_RELEASE);
+    } while (__atomic_load_n(&shm->latest, __ATOMIC_ACQUIRE) != latest);
+
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    VK_CHECK(vkResetCommandBuffer(cmd, 0));
+    VK_CHECK(vkBeginCommandBuffer(cmd, &bi));
+    barrier(frame_img[latest], VK_IMAGE_LAYOUT_GENERAL,
+            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_QUEUE_FAMILY_EXTERNAL,
+            vk_queue_family, 0, VK_ACCESS_TRANSFER_READ_BIT,
+            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    region.imageSubresource.layerCount = 1;
+    region.imageExtent.width = game_w;
+    region.imageExtent.height = game_h;
+    region.imageExtent.depth = 1;
+    vkCmdCopyImageToBuffer(cmd, frame_img[latest], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           hl_buf, 1, &region);
+    VK_CHECK(vkEndCommandBuffer(cmd));
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &cmd;
+    VK_CHECK(vkResetFences(vk_device, 1, &fence));
+    VK_CHECK(vkQueueSubmit(vk_queue, 1, &si, fence));
+    VK_CHECK(vkWaitForFences(vk_device, 1, &fence, VK_TRUE, UINT64_MAX));
+    __atomic_store_n(&shm->in_use, VKVR_NONE, __ATOMIC_RELEASE);
+    return 1;
+}
+
+static void headless_save(void)
+{
+    char path[1024];
+    const char *dir = getenv("VKVR_HEADLESS_DIR");
+    FILE *f;
+    uint32_t i, n = game_w * game_h;
+#ifdef _WIN32
+    char tmp[MAX_PATH];
+    if (!dir || !*dir) {
+        DWORD k = GetTempPathA(sizeof(tmp), tmp);
+        if (k && k < sizeof(tmp) && tmp[k - 1] == '\\')
+            tmp[k - 1] = '\0';
+        dir = k ? tmp : ".";
+    }
+#else
+    if (!dir || !*dir)
+        dir = getenv("TMPDIR") && *getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp";
+#endif
+    snprintf(path, sizeof(path), "%s/vkvr-headless-%u.ppm", dir, hl_saved++);
+    if (!(f = fopen(path, "wb"))) {
+        fprintf(stderr, "vkvr-bridge: cannot write %s\n", path);
+        return;
+    }
+    fprintf(f, "P6\n%u %u\n255\n", game_w, game_h);
+    for (i = 0; i < n; i++)
+        fwrite(hl_px + 4 * (size_t)i, 1, 3, f); /* RGBA -> RGB */
+    fclose(f);
+    printf("headless: saved %s (eyes %ux%u at the top, HUD %ux%u below)\n", path,
+           2 * eye_w, eye_h, hud_w, hud_h);
+    fflush(stdout);
+}
+
+static void headless_main(void)
+{
+    const char *e = getenv("VKVR_HEADLESS_EYE"), *sv = getenv("VKVR_HEADLESS_SAVE");
+    double t0 = vkvr_now_s(), next_save, next_stat, every = sv ? strtod(sv, NULL) : 5.0;
+    uint32_t frames0 = 0, copied = 0;
+
+    eye_w = eye_h = 1024;
+    if (e)
+        sscanf(e, "%ux%u", &eye_w, &eye_h);
+    eye_w &= ~1u;
+    if (eye_w < 64 || eye_h < 64 || eye_w > 4096 || eye_h > 8192)
+        eye_w = eye_h = 1024;
+    if (!(every > 0.0))
+        every = 5.0;
+    next_save = t0 + every;
+    next_stat = t0 + 10.0;
+    printf("headless: no OpenXR; fake headset, eyes %ux%u, 90 degree FOV\n",
+           eye_w, eye_h);
+    create_vulkan_headless();
+    open_socket();
+    fflush(stdout);
+    while (!quit_requested) {
+        double t = vkvr_now_s();
+        poll_game();
+        headless_pose(t - t0);
+        if (headless_copy())
+            copied++;
+        if (shm && copied && t >= next_save) {
+            headless_save();
+            next_save = t + every;
+        }
+        if (shm && t >= next_stat) {
+            printf("headless: %u frames from the game in 10 s, %u copied\n",
+                   shm->frame_count - frames0, copied);
+            fflush(stdout);
+            frames0 = shm->frame_count;
+            copied = 0;
+            next_stat = t + 10.0;
+        }
+        vkvr_sleep_ms(11); /* ~90 Hz, like a headset */
+    }
+    disconnect_game();
+}
+
+int main(int argc, char **argv)
+{
+    int i;
+    const char *h = getenv("VKVR_HEADLESS");
+
+    headless = h && *h && strcmp(h, "0");
+    for (i = 1; i < argc; i++)
+        if (!strcmp(argv[i], "--headless"))
+            headless = 1;
+#ifdef _WIN32
+    /* the game starts the bridge without a window: log to a file */
+    if (!getenv("VKVR_BRIDGE_CONSOLE")) {
+        char path[MAX_PATH];
+        DWORD n = GetTempPathA(sizeof(path) - 20, path);
+        if (n && n < sizeof(path) - 20) {
+            strcat(path, "vkvr-bridge.log");
+            if (freopen(path, "w", stdout))
+                setvbuf(stdout, NULL, _IONBF, 0);
+            freopen(path, "a", stderr);
+            setvbuf(stderr, NULL, _IONBF, 0);
+        }
+    }
+    SetConsoleCtrlHandler(on_console, TRUE);
+#else
+    signal(SIGPIPE, SIG_IGN);
+#endif
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
-    signal(SIGPIPE, SIG_IGN);
+    if (headless) {
+        headless_main();
+        printf("exited\n");
+        return 0;
+    }
     create_instance();
     create_vulkan();
     create_session();
@@ -1454,12 +2010,15 @@ int main(void)
         if (session_running) {
             frame();
         } else {
-            struct timespec ts = {0, 10 * 1000 * 1000};
-            nanosleep(&ts, NULL);
+            vkvr_sleep_ms(10);
         }
     }
     disconnect_game();
+#ifdef _WIN32
+    CloseHandle(pipe_h);
+#else
     close(listen_fd);
+#endif
     xrDestroySession(session);
     xrDestroyInstance(instance);
     printf("exited\n");
