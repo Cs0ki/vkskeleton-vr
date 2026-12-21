@@ -2,10 +2,10 @@
  * vkvr-bridge — 64-bit OpenXR side of vkskeleton-vr (milestone 4).
  *
  * Runs the OpenXR session (SteamVR, WiVRn, any runtime with
- * XR_KHR_vulkan_enable2; under Proton SteamVR is reached through wineopenxr),
+ * XR_KHR_vulkan_enable2),
  * publishes the head pose to the game and shows the game's frames in the
- * headset.  The game (32-bit, vkskeleton-vr.so / .dll) connects over a Unix
- * socket or a named pipe; see common/vkvr_proto.h.
+ * headset.  The game (32-bit, vkskeleton-vr.so) connects over a Unix
+ * socket; see common/vkvr_proto.h.
  *
  * Stereo: the game renders both eyes side by side at the runtime's
  * recommended per-eye size (times VKVR_RES_SCALE, default 1); each eye is
@@ -21,9 +21,6 @@
 #define XR_USE_GRAPHICS_API_VULKAN
 #include "../common/vkvr_os.h"
 #include <vulkan/vulkan.h>
-#ifdef _WIN32
-#include <vulkan/vulkan_win32.h>
-#endif
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
 
@@ -37,21 +34,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#ifndef _WIN32
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
-#endif
 
 #define MAX_IMAGES 8
 
 static volatile sig_atomic_t quit_requested;
 static void on_signal(int sig) { (void)sig; quit_requested = 1; }
-#ifdef _WIN32
-static BOOL WINAPI on_console(DWORD type) { (void)type; quit_requested = 1; return TRUE; }
-#endif
 
 static void die(const char *fmt, ...)
 {
@@ -89,29 +81,15 @@ static uint32_t vk_queue_family;
 static VkCommandPool cmd_pool;
 static VkCommandBuffer cmd;
 static VkFence fence;
-#ifdef _WIN32
-static PFN_vkGetMemoryWin32HandleKHR p_vkGetMemoryWin32HandleKHR;
-#define EXT_MEMORY_EXTENSION VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME
-#define EXT_MEMORY_HANDLE_TYPE VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT
-#else
 static PFN_vkGetMemoryFdKHR p_vkGetMemoryFdKHR;
 #define EXT_MEMORY_EXTENSION VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME
 #define EXT_MEMORY_HANDLE_TYPE VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
-#endif
 static int session_running;
 
 /* ---- game connection state ---- */
-#ifdef _WIN32
-static HANDLE pipe_h = INVALID_HANDLE_VALUE; /* listening / connected pipe */
-static HANDLE game_proc;                     /* handle target: the game */
-static HANDLE shm_map;
-static int client_on;
-#define CLIENT_ON() client_on
-#else
 static int listen_fd = -1, client_fd = -1;
 static int shm_fd = -1;
 #define CLIENT_ON() (client_fd >= 0)
-#endif
 static struct vkvr_shm *shm;
 static int headless;               /* VKVR_HEADLESS=1: no OpenXR, see below */
 static uint32_t game_w, game_h;   /* frame image: both eyes + HUD */
@@ -124,11 +102,39 @@ static int hud_shown;              /* the frame being shown has a HUD */
 
 /* controller actions */
 static XrActionSet action_set;
-static XrAction act_move, act_turn, act_aim[2];
+static XrAction act_move, act_turn, act_aim[2], act_haptic[2];
 static XrSpace aim_space[2];
 static uint32_t cur_buttons;
 static XrPosef head_pose, hand_pose[2];   /* LOCAL, at the display time */
 static int head_ok, hand_ok[2];
+static float stick_move, stick_turn;      /* stick deflection, for the vignette */
+
+/* Comfort vignette (VKVR_VIGNETTE=0..1, default off): the edges of the
+ * view darken while the sticks move you, which many find eases motion
+ * sickness.  One image holds VIGNETTE_LEVELS strengths stacked; the layer
+ * shows the one for the current strength. */
+#define VIGNETTE_SIZE 256
+#define VIGNETTE_LEVELS 8
+#define VIGNETTE_QUAD_M 6.0f      /* quad width at 1 m: +-71 degrees */
+static float vignette_max;        /* VKVR_VIGNETTE */
+static float vignette_level;      /* current, eased */
+static XrSwapchain vignette_swapchain = XR_NULL_HANDLE;
+static XrSwapchainImageVulkan2KHR vignette_images[MAX_IMAGES];
+static uint32_t vignette_count;
+
+/* Menus: while the game shows its mouse cursor the HUD panel stays where it
+ * was (in the room, upright), so it can be pointed at; the right hand's
+ * laser hit goes to the game as the mouse position (vkvr_cursor.c) and a
+ * dot shows it. */
+#define CURSOR_SIZE 32
+#define CURSOR_DOT_M 0.025f
+static int menu_locked;
+static XrPosef menu_pose;         /* the panel, LOCAL */
+static int cursor_shown;
+static XrPosef cursor_pose;       /* the dot, LOCAL */
+static XrSwapchain cursor_swapchain = XR_NULL_HANDLE;
+static XrSwapchainImageVulkan2KHR cursor_images[MAX_IMAGES];
+static uint32_t cursor_count;
 
 /* Left wrist: looked at like a watch (back of the wrist towards you) it
  * shows the chat, the inside of the wrist health and armour.  The game
@@ -192,6 +198,13 @@ static VkDeviceMemory wheel_mem;
 static uint32_t *wheel_px;
 static int wheel_open, wheel_was_held, wheel_sel = -1, wheel_drawn = -2;
 static XrPosef wheel_pose;
+static int wheel_hand = 1;        /* the hand picking from the open ring */
+/* The backpack: either hand reaches over either shoulder, takes hold with
+ * its grip and pulls it to the front: Sven Co-op's inventory opens. */
+static int pack_hand = -1;        /* hand holding the backpack, or -1 */
+static int pack_out;              /* ...pulled round to the front */
+static uint32_t raw_buttons;      /* the controllers, before the backpack */
+static const uint32_t grip_bit[2] = {VKVR_BTN_FLASHLIGHT, VKVR_BTN_WHEEL};
 /* the weapon list the atlas was last drawn from */
 static struct vkvr_icon wheel_icons[VKVR_WHEEL_MAX > VKVR_SLOTS ? VKVR_WHEEL_MAX : VKVR_SLOTS];
 static uint32_t wheel_n, wheel_list, wheel_seq_seen;
@@ -266,17 +279,10 @@ static void create_instance(void)
 
 static void load_export_fn(void)
 {
-#ifdef _WIN32
-    p_vkGetMemoryWin32HandleKHR = (PFN_vkGetMemoryWin32HandleKHR)vkGetDeviceProcAddr(
-        vk_device, "vkGetMemoryWin32HandleKHR");
-    if (!p_vkGetMemoryWin32HandleKHR)
-        die("vkGetMemoryWin32HandleKHR unavailable");
-#else
     p_vkGetMemoryFdKHR =
         (PFN_vkGetMemoryFdKHR)vkGetDeviceProcAddr(vk_device, "vkGetMemoryFdKHR");
     if (!p_vkGetMemoryFdKHR)
         die("vkGetMemoryFdKHR unavailable");
-#endif
 }
 
 static void create_vulkan(void)
@@ -410,7 +416,9 @@ static XrPath path(const char *str)
 struct xr_bind { const char *action, *path; };
 #define L_ "/user/hand/left/input/"
 #define R_ "/user/hand/right/input/"
-#define AIMS {"left_aim", L_ "aim/pose"}, {"right_aim", R_ "aim/pose"}
+#define AIMS {"left_aim", L_ "aim/pose"}, {"right_aim", R_ "aim/pose"}, \
+    {"left_haptic", "/user/hand/left/output/haptic"}, \
+    {"right_haptic", "/user/hand/right/output/haptic"}
 static const struct xr_bind bind_touch[] = {
     {"move", L_ "thumbstick"}, {"turn", R_ "thumbstick"},
     {"attack", R_ "trigger/value"}, {"attack2", L_ "trigger/value"},
@@ -471,6 +479,8 @@ static XrAction action_by_name(const char *name)
     if (!strcmp(name, "turn")) return act_turn;
     if (!strcmp(name, "left_aim")) return act_aim[0];
     if (!strcmp(name, "right_aim")) return act_aim[1];
+    if (!strcmp(name, "left_haptic")) return act_haptic[0];
+    if (!strcmp(name, "right_haptic")) return act_haptic[1];
     for (i = 0; i < NBTN; i++)
         if (!strcmp(name, btn[i].name))
             return btn[i].a;
@@ -493,6 +503,8 @@ static void create_actions(void)
         btn[i].a = make_action(btn[i].name, XR_ACTION_TYPE_BOOLEAN_INPUT);
     act_aim[0] = make_action("left_aim", XR_ACTION_TYPE_POSE_INPUT);
     act_aim[1] = make_action("right_aim", XR_ACTION_TYPE_POSE_INPUT);
+    act_haptic[0] = make_action("left_haptic", XR_ACTION_TYPE_VIBRATION_OUTPUT);
+    act_haptic[1] = make_action("right_haptic", XR_ACTION_TYPE_VIBRATION_OUTPUT);
 
     for (k = 0; k < sizeof(xr_profiles) / sizeof(xr_profiles[0]); k++) {
         XrInteractionProfileSuggestedBinding sb = {
@@ -523,6 +535,196 @@ static void create_actions(void)
         sci.action = act_aim[i];
         sci.poseInActionSpace.orientation.w = 1.0f;
         XR_CHECK(xrCreateActionSpace(session, &sci, &aim_space[i]));
+    }
+}
+
+/* Buzz a controller (0 left, 1 right). */
+static void buzz(int hand, float amplitude, float seconds)
+{
+    XrHapticActionInfo hi = {XR_TYPE_HAPTIC_ACTION_INFO};
+    XrHapticVibration v = {XR_TYPE_HAPTIC_VIBRATION};
+
+    if (headless || !session_running || act_haptic[hand] == XR_NULL_HANDLE)
+        return;
+    hi.action = act_haptic[hand];
+    v.amplitude = fminf(1.0f, fmaxf(0.0f, amplitude));
+    v.duration = (XrDuration)(fmaxf(seconds, 0.005f) * 1e9f);
+    v.frequency = XR_FREQUENCY_UNSPECIFIED;
+    xrApplyHapticFeedback(session, &hi, (const XrHapticBaseHeader *)&v);
+}
+
+/* Buzzes the game asked for (shots, damage, two-handed grip). */
+static void haptics_update(void)
+{
+    static uint32_t seen[2];
+    int i;
+    if (!shm)
+        return;
+    for (i = 0; i < 2; i++) {
+        uint32_t seq = __atomic_load_n(&shm->haptic[i].seq, __ATOMIC_ACQUIRE);
+        if (seq != seen[i]) {
+            seen[i] = seq;
+            buzz(i, shm->haptic[i].amplitude, shm->haptic[i].seconds);
+        }
+    }
+}
+
+/* Is the hand over the shoulder: close to the head and behind it (more
+ * than 110 degrees from where the head faces), not down at the hip?
+ * Reaching there and gripping takes the melee weapon off your back. */
+/* The head lamp's spot on top of the head (game/vkvr_gestures.c
+ * gest_at_head, same numbers): never the backpack. */
+static int lamp_spot(XrPosef head, XrVector3f hand)
+{
+    float dx = hand.x - head.position.x, dy = hand.y - head.position.y;
+    float dz = hand.z - head.position.z;
+
+    return dy > 0.03f && dy < 0.35f && dx * dx + dz * dz < 0.18f * 0.18f;
+}
+
+/* How far the hand is ahead of the head, along its facing on the floor. */
+static float ahead_of(XrPosef head, XrVector3f hand)
+{
+    XrQuaternionf q = head.orientation;
+    float fx = -(2.0f * (q.x * q.z + q.w * q.y)); /* forward (-Z) on the floor */
+    float fz = -(1.0f - 2.0f * (q.x * q.x + q.y * q.y));
+    float fl = sqrtf(fx * fx + fz * fz);
+
+    if (fl < 1e-3f)
+        return 0.0f;
+    return ((hand.x - head.position.x) * fx + (hand.z - head.position.z) * fz) / fl;
+}
+
+/* Behind either shoulder, where a backpack's top is. */
+static int over_shoulder(XrPosef head, XrVector3f hand)
+{
+    float dx = hand.x - head.position.x, dy = hand.y - head.position.y;
+    float dz = hand.z - head.position.z, hl = sqrtf(dx * dx + dz * dz);
+
+    if (dx * dx + dy * dy + dz * dz > 0.45f * 0.45f || dy < -0.25f || hl < 0.05f ||
+        lamp_spot(head, hand))
+        return 0;
+    return ahead_of(head, hand) / hl < -0.34f;
+}
+
+/* The right hip, where the crowbar hangs: 35-95 cm below the eyes (standing
+ * or sitting), to the right of the head's middle, not far ahead of it. */
+static int at_hip(XrPosef head, XrVector3f hand)
+{
+    XrQuaternionf q = head.orientation;
+    float fx = -(2.0f * (q.x * q.z + q.w * q.y)), fz = -(1.0f - 2.0f * (q.x * q.x + q.y * q.y));
+    float fl = sqrtf(fx * fx + fz * fz);
+    float dx = hand.x - head.position.x, dy = hand.y - head.position.y;
+    float dz = hand.z - head.position.z, right, ahead;
+
+    if (fl < 1e-3f || dy > -0.35f || dy < -0.95f)
+        return 0;
+    ahead = (dx * fx + dz * fz) / fl;
+    right = (dx * -fz + dz * fx) / fl; /* forward turned 90 degrees clockwise */
+    return right > 0.08f && right < 0.45f && ahead > -0.30f && ahead < 0.20f;
+}
+
+#define PACK_OPEN_M 0.05f /* pulled this far in front of the head: open */
+
+static void wheel_open_at(int h, XrPosef head)
+{
+    wheel_open = 1;
+    wheel_hand = h;
+    wheel_pose.position = hand_pose[h].position;
+    wheel_pose.orientation = head.orientation;
+    wheel_sel = -1;
+}
+
+/* The backpack: a grip pressed with that hand behind a shoulder takes hold
+ * (a buzz says when a hand is there); pulled round to the front, it is out:
+ * VKVR_BTN_PACK until the grip lets go (the game opens or closes Sven
+ * Co-op's inventory on it).  Let go before that: nothing.  A grip holding
+ * the backpack does not reach the game. */
+static uint32_t backpack_buttons(uint32_t buttons, XrPosef head)
+{
+    static uint32_t prev;
+    static int was_in[2], was_hip, melee;
+    uint32_t pressed = buttons & ~prev;
+    int h, hip = hand_ok[1] && at_hip(head, hand_pose[1].position);
+
+    prev = buttons;
+    /* the crowbar on the right hip: grip there draws it (VKVR_BTN_MELEE
+     * while held; the game puts the gun back on release) */
+    if (hip && !was_hip && !(buttons & VKVR_BTN_WHEEL))
+        buzz(1, 0.2f, 0.02f);
+    was_hip = hip;
+    if ((pressed & VKVR_BTN_WHEEL) && hip && !wheel_open && pack_hand < 0)
+        melee = 1;
+    if (!(buttons & VKVR_BTN_WHEEL))
+        melee = 0;
+    if (melee)
+        return (buttons & ~VKVR_BTN_WHEEL) | VKVR_BTN_MELEE;
+    for (h = 0; h < 2; h++) {
+        int in = hand_ok[h] && over_shoulder(head, hand_pose[h].position);
+        if (in && !was_in[h] && !(buttons & grip_bit[h]))
+            buzz(h, 0.35f, 0.03f);
+        was_in[h] = in;
+        if ((pressed & grip_bit[h]) && in && !wheel_open && pack_hand < 0) {
+            pack_hand = h;
+            buzz(h, 0.5f, 0.04f);
+        }
+    }
+    if (pack_hand >= 0) {
+        if (!(buttons & grip_bit[pack_hand])) {
+            pack_hand = -1;
+            pack_out = 0;
+        } else if (!pack_out && hand_ok[pack_hand] &&
+                   ahead_of(head, hand_pose[pack_hand].position) > PACK_OPEN_M) {
+            pack_out = 1;
+            buzz(pack_hand, 0.4f, 0.05f);
+        }
+    }
+    if (pack_hand >= 0)
+        buttons &= ~grip_bit[pack_hand];
+    if (pack_out)
+        buttons |= VKVR_BTN_PACK;
+    return buttons;
+}
+
+/* The menu pointer: a white dot with a dark rim, premultiplied RGBA. */
+static void cursor_draw(uint32_t *px)
+{
+    int x, y;
+
+    for (y = 0; y < CURSOR_SIZE; y++)
+        for (x = 0; x < CURSOR_SIZE; x++) {
+            float u = (x + 0.5f) / CURSOR_SIZE * 2.0f - 1.0f;
+            float v = (y + 0.5f) / CURSOR_SIZE * 2.0f - 1.0f;
+            float r = sqrtf(u * u + v * v);
+            float a = fminf(1.0f, fmaxf(0.0f, (1.0f - r) * CURSOR_SIZE * 0.5f)); /* edge */
+            float c = r < 0.6f ? 1.0f : 0.1f;                                    /* rim */
+            uint32_t g = (uint32_t)(c * a * 255.0f + 0.5f), al = (uint32_t)(a * 255.0f + 0.5f);
+            px[y * CURSOR_SIZE + x] = g | g << 8 | g << 16 | al << 24;
+        }
+}
+
+/* The vignette image: VIGNETTE_LEVELS squares stacked, black, alpha rising
+ * from clear (inside ~30 degrees) to the level's strength (beyond ~55). */
+static void vignette_draw(uint32_t *px)
+{
+    const float half = VIGNETTE_QUAD_M * 0.5f;
+    const float r0 = tanf(30.0f * (float)M_PI / 180.0f);
+    const float r1 = tanf(55.0f * (float)M_PI / 180.0f);
+    int l, x, y;
+
+    for (l = 0; l < VIGNETTE_LEVELS; l++) {
+        float strength = (float)(l + 1) / VIGNETTE_LEVELS;
+        for (y = 0; y < VIGNETTE_SIZE; y++)
+            for (x = 0; x < VIGNETTE_SIZE; x++) {
+                float u = ((x + 0.5f) / VIGNETTE_SIZE * 2.0f - 1.0f) * half;
+                float v = ((y + 0.5f) / VIGNETTE_SIZE * 2.0f - 1.0f) * half;
+                float t = (sqrtf(u * u + v * v) - r0) / (r1 - r0), a;
+                t = fminf(1.0f, fmaxf(0.0f, t));
+                a = t * t * (3.0f - 2.0f * t) * strength; /* smoothstep */
+                /* premultiplied black: only alpha (byte 3, RGBA) */
+                px[(size_t)(l * VIGNETTE_SIZE + y) * VIGNETTE_SIZE + x] =
+                    (uint32_t)(a * 255.0f + 0.5f) << 24;
+            }
     }
 }
 
@@ -588,19 +790,6 @@ static uint32_t find_memory(uint32_t bits, VkMemoryPropertyFlags want)
 
 static void open_socket(void)
 {
-#ifdef _WIN32
-    /* PIPE_NOWAIT: ConnectNamedPipe / ReadFile return at once, so the
-     * OpenXR frame loop never blocks on the game.  FIRST_PIPE_INSTANCE:
-     * a second bridge fails here instead of fighting over the game. */
-    pipe_h = CreateNamedPipeA(VKVR_PIPE_NAME,
-                              PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
-                              PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_NOWAIT,
-                              1, 64 * 1024, 64 * 1024, 0, NULL);
-    if (pipe_h == INVALID_HANDLE_VALUE)
-        die("CreateNamedPipe %s failed (%lu): another vkvr-bridge running?",
-            VKVR_PIPE_NAME, GetLastError());
-    printf("waiting for the game on %s\n", VKVR_PIPE_NAME);
-#else
     struct sockaddr_un addr;
     socklen_t len = vkvr_socket_addr(&addr);
 
@@ -612,30 +801,17 @@ static void open_socket(void)
         die("bind/listen @%s: %s (another vkvr-bridge running?)",
             addr.sun_path + 1, strerror(errno));
     printf("waiting for the game on @%s\n", addr.sun_path + 1);
-#endif
 }
 
 static void disconnect_game(void)
 {
     uint32_t i;
 
-#ifdef _WIN32
-    if (client_on) {
-        DisconnectNamedPipe(pipe_h); /* listen again on the same instance */
-        client_on = 0;
-        printf("game disconnected\n");
-    }
-    if (game_proc) {
-        CloseHandle(game_proc);
-        game_proc = NULL;
-    }
-#else
     if (client_fd >= 0) {
         close(client_fd);
         client_fd = -1;
         printf("game disconnected\n");
     }
-#endif
     vkDeviceWaitIdle(vk_device);
     if (swapchain != XR_NULL_HANDLE) {
         xrDestroySwapchain(swapchain);
@@ -658,6 +834,15 @@ static void disconnect_game(void)
         xrDestroySwapchain(wheel_swapchain);
         wheel_swapchain = XR_NULL_HANDLE;
     }
+    if (vignette_swapchain != XR_NULL_HANDLE) {
+        xrDestroySwapchain(vignette_swapchain);
+        vignette_swapchain = XR_NULL_HANDLE;
+    }
+    if (cursor_swapchain != XR_NULL_HANDLE) {
+        xrDestroySwapchain(cursor_swapchain);
+        cursor_swapchain = XR_NULL_HANDLE;
+    }
+    menu_locked = cursor_shown = 0;
     wheel_open = 0;
     wheel_drawn = -2;
     hud_shown = 0;
@@ -669,22 +854,17 @@ static void disconnect_game(void)
         frame_img[i] = VK_NULL_HANDLE;
         frame_mem[i] = VK_NULL_HANDLE;
     }
-#ifdef _WIN32
-    if (shm)
-        UnmapViewOfFile(shm);
-    if (shm_map)
-        CloseHandle(shm_map);
-    shm_map = NULL;
-#else
     if (shm)
         munmap(shm, sizeof(*shm));
     if (shm_fd >= 0)
         close(shm_fd);
     shm_fd = -1;
-#endif
     shm = NULL;
     have_frame = 0;
 }
+
+static void image_upload(XrSwapchain sc, XrSwapchainImageVulkan2KHR *imgs,
+                         uint32_t w, uint32_t h);
 
 /* Swapchain holding both eyes; R8G8B8A8 so vkCmdCopyImage can copy
  * the game's bytes unchanged (the game writes gamma-encoded values). */
@@ -746,14 +926,48 @@ static int create_game_swapchain(void)
         wheel_images[i].type = XR_TYPE_SWAPCHAIN_IMAGE_VULKAN2_KHR;
     XR_CHECK(xrEnumerateSwapchainImages(wheel_swapchain, MAX_IMAGES, &wheel_count,
                                         (XrSwapchainImageBaseHeader *)wheel_images));
+    if (vignette_max > 0.0f) {
+        sci.width = VIGNETTE_SIZE;
+        sci.height = VIGNETTE_SIZE * VIGNETTE_LEVELS;
+        XR_CHECK(xrCreateSwapchain(session, &sci, &vignette_swapchain));
+        for (i = 0; i < MAX_IMAGES; i++)
+            vignette_images[i].type = XR_TYPE_SWAPCHAIN_IMAGE_VULKAN2_KHR;
+        XR_CHECK(xrEnumerateSwapchainImages(vignette_swapchain, MAX_IMAGES, &vignette_count,
+                                            (XrSwapchainImageBaseHeader *)vignette_images));
+        vignette_draw(wheel_px);
+        image_upload(vignette_swapchain, vignette_images, VIGNETTE_SIZE,
+                     VIGNETTE_SIZE * VIGNETTE_LEVELS);
+        wheel_drawn = -2; /* wheel_px was borrowed: redraw the wheel */
+    }
+    sci.width = sci.height = CURSOR_SIZE;
+    XR_CHECK(xrCreateSwapchain(session, &sci, &cursor_swapchain));
+    for (i = 0; i < MAX_IMAGES; i++)
+        cursor_images[i].type = XR_TYPE_SWAPCHAIN_IMAGE_VULKAN2_KHR;
+    XR_CHECK(xrEnumerateSwapchainImages(cursor_swapchain, MAX_IMAGES, &cursor_count,
+                                        (XrSwapchainImageBaseHeader *)cursor_images));
+    cursor_draw(wheel_px);
+    image_upload(cursor_swapchain, cursor_images, CURSOR_SIZE, CURSOR_SIZE);
+    wheel_drawn = -2;
     return 1;
 }
 
 static int headless_prepare(void);
 
+/* A number setting from the environment: `def` when unset or out of range */
+static float env_float(const char *name, float def, float lo, float hi)
+{
+    const char *v = getenv(name);
+    char *end;
+    float f;
+
+    if (!v || !*v)
+        return def;
+    f = strtof(v, &end);
+    return end != v && f >= lo && f <= hi ? f : def;
+}
+
 /* Create the shm and the frame images, export them and send vkvr_setup
- * with the handles: SCM_RIGHTS fds on Linux, NT handles duplicated into the
- * game process on Windows. */
+ * with the handles as SCM_RIGHTS fds. */
 static int send_setup(void)
 {
     struct vkvr_setup su = {0};
@@ -761,19 +975,6 @@ static int send_setup(void)
     VkPhysicalDeviceProperties2 pp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
     uint32_t i;
     int ok;
-#ifdef _WIN32
-    HANDLE mine[1 + VKVR_IMAGES] = {0};
-
-    shm_map = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0,
-                                 (DWORD)sizeof(*shm), NULL);
-    if (!shm_map)
-        return 0;
-    shm = (struct vkvr_shm *)MapViewOfFile(shm_map, FILE_MAP_ALL_ACCESS, 0, 0,
-                                           sizeof(*shm));
-    if (!shm)
-        return 0;
-    mine[0] = shm_map;
-#else
     int fds[1 + VKVR_IMAGES];
     char cbuf[CMSG_SPACE(sizeof(fds))];
     struct iovec iov = {&su, sizeof(su)};
@@ -789,12 +990,24 @@ static int send_setup(void)
         return 0;
     }
     fds[0] = shm_fd;
-#endif
     memset(shm, 0, sizeof(*shm));
     shm->magic = VKVR_MAGIC;
     shm->version = VKVR_VERSION;
     shm->in_use = VKVR_NONE;
     shm->smooth_turn = getenv("VKVR_SMOOTH_TURN") && *getenv("VKVR_SMOOTH_TURN") == '1';
+    shm->snap_angle = 45.0f;
+    shm->turn_speed = 120.0f;
+    if (getenv("VKVR_SNAP_ANGLE") && strtof(getenv("VKVR_SNAP_ANGLE"), NULL) >= 5.0f)
+        shm->snap_angle = fminf(180.0f, strtof(getenv("VKVR_SNAP_ANGLE"), NULL));
+    if (getenv("VKVR_TURN_SPEED") && strtof(getenv("VKVR_TURN_SPEED"), NULL) >= 10.0f)
+        shm->turn_speed = fminf(720.0f, strtof(getenv("VKVR_TURN_SPEED"), NULL));
+    /* body gestures (Lambda1VR's ideas): real crouching, reaching out
+     * with the left hand to use, crouch-jump, swinging melee weapons */
+    shm->crouch_drop = env_float("VKVR_CROUCH", 0.30f, 0.0f, 1.5f);
+    shm->height = env_float("VKVR_HEIGHT", 0.0f, -1.5f, 1.5f);
+    shm->use_reach = env_float("VKVR_USE_REACH", 0.45f, 0.0f, 1.5f);
+    shm->swing_speed = env_float("VKVR_SWING", 2.5f, 0.0f, 20.0f);
+    shm->crouch_jump = env_float("VKVR_CROUCH_JUMP", 1.0f, 0.0f, 1.0f) >= 0.5f;
     shm->vm_offset[0] = 4.0f; /* right, up, back (GL eye space), game units */
     shm->vm_offset[1] = -6.0f;
     shm->vm_offset[2] = -10.0f;
@@ -835,22 +1048,12 @@ static int send_setup(void)
             find_memory(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         VK_CHECK(vkAllocateMemory(vk_device, &mai, NULL, &frame_mem[i]));
         VK_CHECK(vkBindImageMemory(vk_device, frame_img[i], frame_mem[i], 0));
-#ifdef _WIN32
-        {
-            VkMemoryGetWin32HandleInfoKHR ghi = {
-                VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR};
-            ghi.memory = frame_mem[i];
-            ghi.handleType = EXT_MEMORY_HANDLE_TYPE;
-            VK_CHECK(p_vkGetMemoryWin32HandleKHR(vk_device, &ghi, &mine[1 + i]));
-        }
-#else
         {
             VkMemoryGetFdInfoKHR gfi = {VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR};
             gfi.memory = frame_mem[i];
             gfi.handleType = EXT_MEMORY_HANDLE_TYPE;
             VK_CHECK(p_vkGetMemoryFdKHR(vk_device, &gfi, &fds[1 + i]));
         }
-#endif
         su.mem_size[i] = (uint32_t)mr.size;
         su.mem_type_index[i] = mai.memoryTypeIndex;
     }
@@ -869,25 +1072,6 @@ static int send_setup(void)
     su.image_count = VKVR_IMAGES;
     memcpy(su.device_uuid, idp.deviceUUID, 16);
 
-#ifdef _WIN32
-    ok = 1;
-    for (i = 0; i < 1 + VKVR_IMAGES; i++) {
-        HANDLE theirs = NULL;
-        if (!DuplicateHandle(GetCurrentProcess(), mine[i], game_proc, &theirs, 0,
-                             FALSE, DUPLICATE_SAME_ACCESS)) {
-            fprintf(stderr, "vkvr-bridge: DuplicateHandle into the game failed (%lu)\n",
-                    GetLastError());
-            ok = 0;
-        }
-        su.handle[i] = (uint32_t)(uintptr_t)theirs; /* handles fit in 32 bits */
-        if (i > 0)
-            CloseHandle(mine[i]); /* the memory stays alive while allocated */
-    }
-    if (ok) {
-        DWORD wrote = 0;
-        ok = WriteFile(pipe_h, &su, sizeof(su), &wrote, NULL) && wrote == sizeof(su);
-    }
-#else
     msg.msg_iov = &iov;
     msg.msg_iovlen = 1;
     msg.msg_control = cbuf;
@@ -900,31 +1084,15 @@ static int send_setup(void)
     ok = sendmsg(client_fd, &msg, MSG_NOSIGNAL) == (ssize_t)sizeof(su);
     for (i = 1; i < 1 + VKVR_IMAGES; i++)
         close(fds[i]); /* the game holds its own copies now */
-#endif
     return ok;
 }
 
 /* Receive the game's hello once a client is connected (up to 2 s). */
 static int read_hello(struct vkvr_hello *hello)
 {
-#ifdef _WIN32
-    double until = vkvr_now_s() + 2.0;
-    DWORD avail = 0, got = 0;
-    for (;;) {
-        if (!PeekNamedPipe(pipe_h, NULL, 0, NULL, &avail, NULL))
-            return 0;
-        if (avail >= sizeof(*hello))
-            return ReadFile(pipe_h, hello, sizeof(*hello), &got, NULL) &&
-                   got == sizeof(*hello);
-        if (vkvr_now_s() > until)
-            return 0;
-        Sleep(5);
-    }
-#else
     struct timeval tv = {2, 0};
     setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     return recv(client_fd, hello, sizeof(*hello), MSG_WAITALL) == (ssize_t)sizeof(*hello);
-#endif
 }
 
 /* Accept the game (non-blocking) and finish the handshake. */
@@ -933,16 +1101,10 @@ static void poll_game(void)
     struct vkvr_hello hello;
 
     if (!CLIENT_ON()) {
-#ifdef _WIN32
-        if (ConnectNamedPipe(pipe_h, NULL) || GetLastError() != ERROR_PIPE_CONNECTED)
-            return; /* still listening (or a stale client went away) */
-        client_on = 1;
-#else
         int fd = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC);
         if (fd < 0)
             return;
         client_fd = fd;
-#endif
         /* the hello is sent right after connect */
         if (!read_hello(&hello) || hello.magic != VKVR_MAGIC ||
             hello.version != VKVR_VERSION || !hello.width || !hello.height ||
@@ -951,15 +1113,6 @@ static void poll_game(void)
             disconnect_game();
             return;
         }
-#ifdef _WIN32
-        game_proc = OpenProcess(PROCESS_DUP_HANDLE, FALSE, hello.pid);
-        if (!game_proc) {
-            fprintf(stderr, "vkvr-bridge: OpenProcess(%u) failed (%lu)\n",
-                    hello.pid, GetLastError());
-            disconnect_game();
-            return;
-        }
-#endif
         hud_w = hello.width;
         hud_h = hello.height;
         game_w = 2 * eye_w > hud_w ? 2 * eye_w : hud_w;
@@ -975,28 +1128,18 @@ static void poll_game(void)
             disconnect_game();
             return;
         }
-#ifndef _WIN32
         fcntl(client_fd, F_SETFL, O_NONBLOCK);
-#endif
         printf("game connected (pid %u): eyes %ux%u, HUD %ux%u\n", hello.pid,
                2 * eye_w, eye_h, hud_w, hud_h);
         fflush(stdout);
         return;
     }
-#ifdef _WIN32
-    {
-        DWORD avail;
-        if (!PeekNamedPipe(pipe_h, NULL, 0, NULL, &avail, NULL))
-            disconnect_game();
-    }
-#else
     {
         char c;
         ssize_t n = recv(client_fd, &c, 1, MSG_DONTWAIT);
         if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK))
             disconnect_game();
     }
-#endif
 }
 
 static void write_pose(XrTime time)
@@ -1045,8 +1188,8 @@ static void write_pose(XrTime time)
         __atomic_add_fetch(&shm->pose_seq, 1, __ATOMIC_ACQ_REL);
         memcpy(shm->move, mv, sizeof(mv));
         memcpy(shm->turn, tn, sizeof(tn));
-        shm->buttons = buttons;
-        cur_buttons = buttons;
+        stick_move = sqrtf(mv[0] * mv[0] + mv[1] * mv[1]);
+        stick_turn = shm->smooth_turn ? fabsf(tn[0]) : 0.0f;
         for (i = 0; i < 2; i++) {
             XrSpaceLocation hl = {XR_TYPE_SPACE_LOCATION};
             hand_ok[i] = XR_SUCCEEDED(xrLocateSpace(aim_space[i], local_space, time, &hl)) &&
@@ -1063,6 +1206,10 @@ static void write_pose(XrTime time)
             shm->hand_p[i][1] = hl.pose.position.y;
             shm->hand_p[i][2] = hl.pose.position.z;
         }
+        raw_buttons = buttons;
+        buttons = backpack_buttons(buttons, loc.pose);
+        shm->buttons = buttons;
+        cur_buttons = buttons;
     }
     head_pose = loc.pose;
     head_ok = 1;
@@ -1254,6 +1401,80 @@ static XrPosef pose_mul(XrPosef a, XrPosef b)
     return r;
 }
 
+static XrPosef pose_inv(XrPosef a)
+{
+    XrPosef r = {{-a.orientation.x, -a.orientation.y, -a.orientation.z, a.orientation.w}, {0, 0, 0}};
+    XrPosef t = {{0, 0, 0, 1}, {-a.position.x, -a.position.y, -a.position.z}};
+    r.position = pose_mul(r, t).position;
+    return r;
+}
+
+/* Where an aim pose's ray (its -Z) meets a w x h panel (facing +Z, centred
+ * on its pose): 0..1 from the top left, and the dot's pose just in front.
+ * 0 if it misses or points away. */
+static int panel_hit(XrPosef panel, float w, float h, XrPosef hand, float uv[2], XrPosef *dot)
+{
+    XrPosef rel = pose_mul(pose_inv(panel), hand);
+    XrPosef dir = {rel.orientation, {0, 0, 0}}, fwd = {{0, 0, 0, 1}, {0, 0, -1}};
+    XrVector3f o = rel.position, d = pose_mul(dir, fwd).position;
+    float t, x, y;
+
+    if (d.z > -1e-4f || o.z <= 0.0f)
+        return 0;
+    t = -o.z / d.z;
+    x = o.x + t * d.x;
+    y = o.y + t * d.y;
+    if (fabsf(x) > w * 0.5f || fabsf(y) > h * 0.5f)
+        return 0;
+    uv[0] = x / w + 0.5f;
+    uv[1] = 0.5f - y / h;
+    if (dot) {
+        XrPosef at = {{0, 0, 0, 1}, {x, y, 0.005f}};
+        *dot = pose_mul(panel, at);
+    }
+    return 1;
+}
+
+/* The panel in front of the head, upright, turned only by the head's yaw. */
+static XrPosef panel_ahead(XrPosef head, float dist)
+{
+    XrPosef p = {{0, 0, 0, 1}, head.position};
+    XrPosef rot = {head.orientation, {0, 0, 0}}, fwd = {{0, 0, 0, 1}, {0, 0, -1}};
+    XrVector3f f = pose_mul(rot, fwd).position;
+    float yaw = atan2f(-f.x, -f.z);
+
+    p.orientation.y = sinf(yaw * 0.5f);
+    p.orientation.w = cosf(yaw * 0.5f);
+    p.position.x -= sinf(yaw) * dist;
+    p.position.z -= cosf(yaw) * dist;
+    return p;
+}
+
+/* Menus: lock the panel while the game's cursor is up, and point at it. */
+static void menu_update(void)
+{
+    float uv[2];
+
+    cursor_shown = 0;
+    if (!shm || !head_ok || !__atomic_load_n(&shm->cursor_mode, __ATOMIC_ACQUIRE)) {
+        menu_locked = 0;
+        if (shm)
+            __atomic_store_n(&shm->cursor_valid, 0u, __ATOMIC_RELEASE);
+        return;
+    }
+    if (!menu_locked) {
+        menu_pose = panel_ahead(head_pose, hud_dist);
+        menu_locked = 1;
+        printf("menu: panel held in place for pointing\n");
+    }
+    cursor_shown = hand_ok[1] && hud_w && hud_h &&
+                   panel_hit(menu_pose, hud_width, hud_width * (float)hud_h / (float)hud_w,
+                             hand_pose[1], uv, &cursor_pose);
+    if (cursor_shown)
+        memcpy(shm->cursor, uv, sizeof(uv));
+    __atomic_store_n(&shm->cursor_valid, (uint32_t)cursor_shown, __ATOMIC_RELEASE);
+}
+
 /* Where item k of n floats, in the wheel's frame (x right, y up, metres):
  * rings around the hand, inner first (7, then 14, then the rest), each
  * starting at the top, clockwise. Neighbours are > ITEM_W_M apart. */
@@ -1429,24 +1650,21 @@ static void panel_update(wrist_t *w, const struct vkvr_panel *p)
         image_upload(w->sc, w->img, pw, ph);
 }
 
-/* Alyx-style weapon select: hold the right grip and your weapons' HUD icons
- * float in a ring around the hand, facing you; move the hand onto one and
- * release to pick it (release in the middle: nothing). */
+/* Alyx-style weapon select: hold the right grip and your weapons' HUD icons float in a ring around the
+ * hand, facing you; move the hand onto one and release to pick it (release
+ * in the middle: nothing). */
 static void wheel_update(void)
 {
-    int held = (cur_buttons & VKVR_BTN_WHEEL) != 0;
+    int front = (cur_buttons & VKVR_BTN_WHEEL) != 0, held;
 
     if (!shm || wheel_swapchain == XR_NULL_HANDLE) {
         wheel_open = 0;
         return;
     }
-    if (held && !wheel_open && !wheel_was_held && hand_ok[1] && head_ok) {
-        wheel_open = 1;
-        wheel_pose.position = hand_pose[1].position;
-        wheel_pose.orientation = head_pose.orientation;
-        wheel_sel = -1;
-    }
-    wheel_was_held = held;
+    if (front && !wheel_open && !wheel_was_held && hand_ok[1] && head_ok)
+        wheel_open_at(1, head_pose);
+    wheel_was_held = front;
+    held = (raw_buttons & grip_bit[wheel_hand]) != 0;
     if (!wheel_open) {
         /* redraw while closed, when the weapons change, so opening is free */
         if (wheel_drawn == -2 ||
@@ -1463,16 +1681,19 @@ static void wheel_update(void)
         }
         return;
     }
-    if (hand_ok[1]) {
+    if (hand_ok[wheel_hand]) {
+        const XrVector3f hp = hand_pose[wheel_hand].position;
         XrPosef inv = {{-wheel_pose.orientation.x, -wheel_pose.orientation.y,
                         -wheel_pose.orientation.z, wheel_pose.orientation.w},
                        {0, 0, 0}};
         XrPosef d = {{0, 0, 0, 1},
-                     {hand_pose[1].position.x - wheel_pose.position.x,
-                      hand_pose[1].position.y - wheel_pose.position.y,
-                      hand_pose[1].position.z - wheel_pose.position.z}};
+                     {hp.x - wheel_pose.position.x, hp.y - wheel_pose.position.y,
+                      hp.z - wheel_pose.position.z}};
         XrVector3f l = pose_mul(inv, d).position; /* in the wheel's frame */
-        wheel_sel = wheel_pick(l.x, l.y, wheel_entries());
+        int sel = wheel_pick(l.x, l.y, wheel_entries());
+        if (sel >= 0 && sel != wheel_sel)
+            buzz(wheel_hand, 0.15f, 0.015f); /* a tick as the hand moves onto a weapon */
+        wheel_sel = sel;
     }
     if (!held) {
         if (wheel_sel >= 0) {
@@ -1550,8 +1771,10 @@ static void frame(void)
     XrCompositionLayerQuad quad = {XR_TYPE_COMPOSITION_LAYER_QUAD};
     XrCompositionLayerQuad wrist = {XR_TYPE_COMPOSITION_LAYER_QUAD};
     XrCompositionLayerQuad label = {XR_TYPE_COMPOSITION_LAYER_QUAD};
+    XrCompositionLayerQuad vignette = {XR_TYPE_COMPOSITION_LAYER_QUAD};
+    XrCompositionLayerQuad dot = {XR_TYPE_COMPOSITION_LAYER_QUAD};
     XrCompositionLayerQuad items[VKVR_WHEEL_MAX];
-    const XrCompositionLayerBaseHeader *layers[4 + VKVR_WHEEL_MAX];
+    const XrCompositionLayerBaseHeader *layers[6 + VKVR_WHEEL_MAX];
     XrPosef pose[2];
     XrFovf fov[2];
     int e;
@@ -1561,6 +1784,8 @@ static void frame(void)
     fei.displayTime = fs.predictedDisplayTime;
     fei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
     write_pose(fs.predictedDisplayTime);
+    menu_update();
+    haptics_update();
     wheel_update();
     if (shm) {
         panel_update(&vitals_panel, &shm->vitals);
@@ -1582,6 +1807,29 @@ static void frame(void)
         layers[0] = (const XrCompositionLayerBaseHeader *)&layer;
         fei.layerCount = 1;
         mirror_n = 0;
+        if (vignette_swapchain != XR_NULL_HANDLE) {
+            /* eased towards the sticks' deflection (~0.15 s) */
+            float m = fmaxf(stick_move > 0.15f ? stick_move : 0.0f,
+                            stick_turn > 0.15f ? stick_turn : 0.0f);
+            int lvl;
+            vignette_level += (fminf(m, 1.0f) * vignette_max - vignette_level) * 0.1f;
+            lvl = (int)(vignette_level * VIGNETTE_LEVELS + 0.5f);
+            if (lvl > VIGNETTE_LEVELS)
+                lvl = VIGNETTE_LEVELS;
+            if (lvl > 0) {
+                vignette.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+                vignette.space = view_space;
+                vignette.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+                vignette.subImage.swapchain = vignette_swapchain;
+                vignette.subImage.imageRect.offset.y = (lvl - 1) * VIGNETTE_SIZE;
+                vignette.subImage.imageRect.extent.width = VIGNETTE_SIZE;
+                vignette.subImage.imageRect.extent.height = VIGNETTE_SIZE;
+                vignette.pose.orientation.w = 1.0f;
+                vignette.pose.position.z = -1.0f;
+                vignette.size.width = vignette.size.height = VIGNETTE_QUAD_M;
+                layers[fei.layerCount++] = (const XrCompositionLayerBaseHeader *)&vignette;
+            }
+        }
         if (hud_shown) {
             /* head-locked panel; premultiplied alpha over the world */
             quad.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
@@ -1592,9 +1840,24 @@ static void frame(void)
             quad.subImage.imageRect.extent.height = (int32_t)hud_h;
             quad.pose.orientation.w = 1.0f;
             quad.pose.position.z = -hud_dist;
+            if (menu_locked) { /* a menu: stays put in the room */
+                quad.space = local_space;
+                quad.pose = menu_pose;
+            }
             quad.size.width = hud_width;
             quad.size.height = hud_width * (float)hud_h / (float)hud_w;
             layers[fei.layerCount++] = (const XrCompositionLayerBaseHeader *)&quad;
+            if (cursor_shown && cursor_swapchain != XR_NULL_HANDLE) {
+                dot.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+                dot.space = local_space;
+                dot.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+                dot.subImage.swapchain = cursor_swapchain;
+                dot.subImage.imageRect.extent.width = CURSOR_SIZE;
+                dot.subImage.imageRect.extent.height = CURSOR_SIZE;
+                dot.pose = cursor_pose;
+                dot.size.width = dot.size.height = CURSOR_DOT_M;
+                layers[fei.layerCount++] = (const XrCompositionLayerBaseHeader *)&dot;
+            }
             if (hand_ok[0] && head_ok) {
                 /* Which side of the left wrist faces the eyes?  Aim pose: -X
                  * is the back of the hand, +X the palm side.  The panel lies
@@ -1659,7 +1922,7 @@ static void frame(void)
             float t = (float)(fs.predictedDisplayTime % 100000000000LL) * 1e-9f;
             int k, n = wheel_entries();
             for (k = 0; k < n && fei.layerCount < max_layers &&
-                        fei.layerCount < 4 + VKVR_WHEEL_MAX; k++) {
+                        fei.layerCount < 5 + VKVR_WHEEL_MAX; k++) {
                 XrCompositionLayerQuad *q = &items[k];
                 float x, y, big = k == wheel_sel ? 1.3f : 1.0f;
                 XrPosef off = {{0, 0, 0, 1}, {0, 0, 0}};
@@ -1818,6 +2081,33 @@ static void headless_pose(double t)
     memset(shm->turn, 0, sizeof(shm->turn));
     shm->buttons = 0;
     shm->hand_valid[0] = shm->hand_valid[1] = 0;
+    {
+        /* VKVR_HEADLESS_HANDS: fake controllers pointing ahead, right hand
+         * at the hip; 1: left hand out to the left, 2: left hand on a
+         * rifle's foregrip.  VKVR_HEADLESS_BUTTONS: VKVR_BTN_* bits held
+         * ("bits@seconds": held every other period, for presses). */
+        const char *hs = getenv("VKVR_HEADLESS_HANDS"), *bs = getenv("VKVR_HEADLESS_BUTTONS");
+        int mode = hs ? atoi(hs) : 0, i;
+        static const float pos[3][2][3] = {
+            {{0}},
+            {{-0.20f, -0.22f, -0.38f}, {0.16f, -0.25f, -0.35f}},
+            {{0.10f, -0.17f, -0.62f}, {0.16f, -0.25f, -0.35f}},
+        };
+        if (mode >= 1 && mode <= 2)
+            for (i = 0; i < 2; i++) {
+                memcpy(shm->hand_p[i], pos[mode][i], sizeof(shm->hand_p[i]));
+                shm->hand_q[i][0] = shm->hand_q[i][1] = shm->hand_q[i][2] = 0.0f;
+                shm->hand_q[i][3] = 1.0f;
+                shm->hand_valid[i] = 1;
+            }
+        if (bs) { /* "bits" held, or "bits@seconds": held every other period */
+            char *at;
+            uint32_t bits = (uint32_t)strtoul(bs, &at, 0);
+            double per = *at == '@' ? strtod(at + 1, NULL) : 0.0;
+            if (per <= 0.0 || (long)(t / per) % 2)
+                shm->buttons = bits;
+        }
+    }
     for (e = 0; e < 2; e++) {
         shm->eye_q[e][0] = shm->eye_q[e][1] = shm->eye_q[e][2] = 0.0f;
         shm->eye_q[e][3] = 1.0f;
@@ -1834,6 +2124,18 @@ static void headless_pose(double t)
     shm->pose_p[0] = shm->pose_p[1] = shm->pose_p[2] = 0.0f;
     shm->pose_valid = 1;
     __atomic_add_fetch(&shm->pose_seq, 1, __ATOMIC_ACQ_REL);
+    /* the same poses for the bridge's own use (menu pointing) */
+    head_pose.orientation.x = shm->pose_q[0], head_pose.orientation.y = shm->pose_q[1];
+    head_pose.orientation.z = shm->pose_q[2], head_pose.orientation.w = shm->pose_q[3];
+    head_pose.position.x = head_pose.position.y = head_pose.position.z = 0.0f;
+    head_ok = 1;
+    for (e = 0; e < 2; e++) {
+        hand_ok[e] = (int)shm->hand_valid[e];
+        hand_pose[e].orientation.x = shm->hand_q[e][0], hand_pose[e].orientation.y = shm->hand_q[e][1];
+        hand_pose[e].orientation.z = shm->hand_q[e][2], hand_pose[e].orientation.w = shm->hand_q[e][3];
+        hand_pose[e].position.x = shm->hand_p[e][0], hand_pose[e].position.y = shm->hand_p[e][1];
+        hand_pose[e].position.z = shm->hand_p[e][2];
+    }
 }
 
 /* Copy the newest published frame into hl_px (same claim protocol as
@@ -1884,22 +2186,22 @@ static void headless_save(void)
     const char *dir = getenv("VKVR_HEADLESS_DIR");
     FILE *f;
     uint32_t i, n = game_w * game_h;
-#ifdef _WIN32
-    char tmp[MAX_PATH];
-    if (!dir || !*dir) {
-        DWORD k = GetTempPathA(sizeof(tmp), tmp);
-        if (k && k < sizeof(tmp) && tmp[k - 1] == '\\')
-            tmp[k - 1] = '\0';
-        dir = k ? tmp : ".";
-    }
-#else
     if (!dir || !*dir)
         dir = getenv("TMPDIR") && *getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp";
-#endif
     snprintf(path, sizeof(path), "%s/vkvr-headless-%u.ppm", dir, hl_saved++);
     if (!(f = fopen(path, "wb"))) {
         fprintf(stderr, "vkvr-bridge: cannot write %s\n", path);
         return;
+    }
+    if (cursor_shown && shm) { /* the menu pointer: a red cross on the HUD */
+        int cx = (int)(shm->cursor[0] * hud_w), cy = (int)(shm->cursor[1] * hud_h), k;
+        for (k = -10; k <= 10; k++) {
+            int pts[2][2] = {{cx + k, cy}, {cx, cy + k}}, j;
+            for (j = 0; j < 2; j++)
+                if (pts[j][0] >= 0 && pts[j][0] < (int)hud_w && pts[j][1] >= 0 && pts[j][1] < (int)hud_h)
+                    memcpy(hl_px + 4 * ((size_t)(eye_h + pts[j][1]) * game_w + pts[j][0]),
+                           "\xff\0\0\xff", 4);
+        }
     }
     fprintf(f, "P6\n%u %u\n255\n", game_w, game_h);
     for (i = 0; i < n; i++)
@@ -1935,6 +2237,7 @@ static void headless_main(void)
         double t = vkvr_now_s();
         poll_game();
         headless_pose(t - t0);
+        menu_update();
         if (headless_copy())
             copied++;
         if (shm && copied && t >= next_save) {
@@ -1963,23 +2266,7 @@ int main(int argc, char **argv)
     for (i = 1; i < argc; i++)
         if (!strcmp(argv[i], "--headless"))
             headless = 1;
-#ifdef _WIN32
-    /* the game starts the bridge without a window: log to a file */
-    if (!getenv("VKVR_BRIDGE_CONSOLE")) {
-        char path[MAX_PATH];
-        DWORD n = GetTempPathA(sizeof(path) - 20, path);
-        if (n && n < sizeof(path) - 20) {
-            strcat(path, "vkvr-bridge.log");
-            if (freopen(path, "w", stdout))
-                setvbuf(stdout, NULL, _IONBF, 0);
-            freopen(path, "a", stderr);
-            setvbuf(stderr, NULL, _IONBF, 0);
-        }
-    }
-    SetConsoleCtrlHandler(on_console, TRUE);
-#else
     signal(SIGPIPE, SIG_IGN);
-#endif
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
     if (headless) {
@@ -1998,6 +2285,8 @@ int main(int argc, char **argv)
         if (d && strtof(d, NULL) > 0.2f) hud_dist = strtof(d, NULL);
         if (w && strtof(w, NULL) > 0.1f) hud_width = strtof(w, NULL);
     }
+    if (getenv("VKVR_VIGNETTE"))
+        vignette_max = fminf(1.0f, fmaxf(0.0f, strtof(getenv("VKVR_VIGNETTE"), NULL)));
     open_socket();
     fflush(stdout);
 
@@ -2014,11 +2303,7 @@ int main(int argc, char **argv)
         }
     }
     disconnect_game();
-#ifdef _WIN32
-    CloseHandle(pipe_h);
-#else
     close(listen_fd);
-#endif
     xrDestroySession(session);
     xrDestroyInstance(instance);
     printf("exited\n");

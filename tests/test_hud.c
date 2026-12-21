@@ -2,6 +2,7 @@
  *   gcc -w -o /tmp/test_hud tests/test_hud.c && (cd "$SVEN_DIR" && /tmp/test_hud [out_dir])
  * Writes vitals.ppm / chat.ppm / label.ppm (premultiplied, over black) to out_dir. */
 #include "../game/vkvr_weapons.c"
+#include "../game/vkvr_haptics.c"
 #include "../game/vkvr_hud.c"
 #include <assert.h>
 

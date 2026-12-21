@@ -19,6 +19,7 @@ typedef void *(*fn_extradata)(void *model);
 
 static fn_get_studio real_get_studio;
 static void *const *studio_api;        /* engine_studio_api_t */
+#define STUDIO_MOD_FOR_NAME 3
 #define STUDIO_MOD_EXTRADATA 4
 
 /* studiohdr_t / mstudio*_t offsets (32-bit) */
@@ -110,17 +111,31 @@ int hands_strip(char *hdr, long len, const char *tex, long tlen)
 
 static int wrap_get_studio(int version, void **ppinterface, void *pstudio)
 {
+    if (!studio_api)
+        fprintf(stderr, "vkvr: studio interface seen\n");
     studio_api = pstudio;
     return real_get_studio(version, ppinterface, pstudio);
 }
 
 void *hands_client_symbol(const char *name, void *real)
 {
-    if (!strcmp(name, "HUD_GetStudioModelInterface") && !real_get_studio) {
+    /* every lookup: the export is looked up more than once, and the last
+     * one is what gets called */
+    if (!strcmp(name, "HUD_GetStudioModelInterface") && real != (void *)wrap_get_studio) {
         real_get_studio = (fn_get_studio)real;
         return (void *)wrap_get_studio;
     }
     return NULL;
+}
+
+int studio_ready(void) { return studio_api && studio_api[STUDIO_MOD_FOR_NAME]; }
+
+/* Load a model the server never precached (the client's own models). */
+void *studio_load_model(const char *name)
+{
+    if (!studio_api || !studio_api[STUDIO_MOD_FOR_NAME])
+        return NULL;
+    return ((void *(*)(const char *, int))studio_api[STUDIO_MOD_FOR_NAME])(name, 0);
 }
 
 /* A studio model's box around its whole mesh (studiohdr_t bbmin/bbmax, or

@@ -2,6 +2,7 @@
  *   gcc -w -o /tmp/test_hands tests/test_hands.c && (cd "$SVEN_DIR" && /tmp/test_hands) */
 #include "../game/vkvr_hands.c"
 #include "../game/vkvr_weapons.c"
+#include "../game/vkvr_haptics.c"
 #include "../game/vkvr_hud.c"
 #include <assert.h>
 

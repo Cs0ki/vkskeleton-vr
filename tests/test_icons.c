@@ -1,6 +1,7 @@
 /* Run from the Sven Co-op folder:
  *   gcc -w -o /tmp/test_icons tests/test_icons.c && (cd "$SVEN_DIR" && /tmp/test_icons) */
 #include "../game/vkvr_weapons.c"
+#include "../game/vkvr_haptics.c"
 #include "../game/vkvr_hud.c"
 #include <assert.h>
 static void noop_txfer(void *a, const void *b, void *c, const void *d, void *e, const void *f)

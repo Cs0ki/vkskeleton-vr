@@ -19,6 +19,7 @@
 #include "../common/vkvr_proto.h"
 #include "vkvr_weapons.h"
 #include "vkvr_hud.h"
+#include "vkvr_haptics.h"
 
 #include <stdint.h>
 #include <ctype.h>
@@ -33,6 +34,7 @@
 #define ENG_SERVER_CMD 19
 #define ENG_CLIENT_CMD 20
 #define ENG_V_APPLYSHAKE 56
+#define ENG_HOOK_EVENT 69
 
 typedef int (*fn_msg)(const char *name, int size, void *buf);
 typedef int (*fn_hook_user_msg)(const char *name, fn_msg fn);
@@ -47,7 +49,10 @@ static void *eng_copy[ENG_TABLE];      /* what client.so gets */
 static fn_initialize real_initialize;
 static fn_txfer real_txfer;
 static fn_msg real_weaponlist, real_health, real_battery, real_saytext, real_custweapon,
-    real_weaponspr, real_statustext, real_statusvalue, real_hudtext;
+    real_weaponspr, real_statustext, real_statusvalue, real_hudtext, real_damage,
+    real_curweapon;
+typedef int (*fn_hook_event)(const char *name, void *fn);
+static int cur_weapon; /* the weapon in hand (CurWeapon) */
 
 static struct {
     char name[64];
@@ -192,6 +197,33 @@ static int msg_hudtext(const char *name, int size, void *buf)
     return real_hudtext ? real_hudtext(name, size, buf) : 1;
 }
 
+static void set_current(int id)
+{
+    if (id > 0 && id < MAX_WEAPONS && id != cur_weapon) {
+        cur_weapon = id;
+        if (weap[id].known)
+            fprintf(stderr, "vkvr: weapon in hand: %s\n", weap[id].name);
+    }
+}
+
+/* Sven: state (byte, bit 1 = current), id (short), clip, clip2 (longs);
+ * HL: state, id, clip (bytes) */
+static int msg_curweapon(const char *name, int size, void *buf)
+{
+    const unsigned char *b = buf;
+    if (size >= 11 && (b[0] & 1))
+        set_current((int16_t)(b[1] | b[2] << 8));
+    else if (size == 3 && (b[0] & 1))
+        set_current(b[1]);
+    return real_curweapon ? real_curweapon(name, size, buf) : 1;
+}
+
+static int msg_damage(const char *name, int size, void *buf)
+{
+    haptics_damage(buf, size);
+    return real_damage ? real_damage(name, size, buf) : 1;
+}
+
 static int hook_user_msg(const char *name, fn_msg fn)
 {
     static const struct { const char *name; fn_msg *real, ours; } m[] = {
@@ -204,6 +236,8 @@ static int hook_user_msg(const char *name, fn_msg fn)
         {"StatusText", &real_statustext, msg_statustext},
         {"StatusValue", &real_statusvalue, msg_statusvalue},
         {"HudText", &real_hudtext, msg_hudtext},
+        {"Damage", &real_damage, msg_damage},
+        {"CurWeapon", &real_curweapon, msg_curweapon},
     };
     unsigned i;
     for (i = 0; i < sizeof(m) / sizeof(m[0]); i++)
@@ -222,6 +256,12 @@ static void no_shake(float *origin, float *angles, float factor)
     (void)origin, (void)angles, (void)factor;
 }
 
+/* Weapon events (shots): wrapped so the gun hand buzzes (vkvr_haptics.c) */
+static int hook_event(const char *name, void *fn)
+{
+    return ((fn_hook_event)engine[ENG_HOOK_EVENT])(name, haptics_wrap_event(name, fn));
+}
+
 static int wrap_initialize(void *funcs, int version)
 {
     engine = funcs;
@@ -230,6 +270,8 @@ static int wrap_initialize(void *funcs, int version)
     memcpy(eng_copy, funcs, sizeof(eng_copy));
     eng_copy[ENG_HOOK_USER_MSG] = (void *)hook_user_msg;
     eng_copy[ENG_V_APPLYSHAKE] = (void *)no_shake;
+    if (engine[ENG_HOOK_EVENT])
+        eng_copy[ENG_HOOK_EVENT] = (void *)hook_event;
     return real_initialize(eng_copy, version);
 }
 
@@ -484,5 +526,49 @@ int weapons_select(uint32_t list, uint32_t index)
         ((fn_cmd)engine[ENG_SERVER_CMD])(weap[list_ids[index]].name);
         return list_ids[index];
     }
+    return 0;
+}
+
+int weapons_current(void)
+{
+    return owned(cur_weapon) ? cur_weapon : 0;
+}
+
+int weapons_select_id(int id)
+{
+    if (!engine || id <= 0 || id >= MAX_WEAPONS || !owned(id))
+        return 0;
+    ((fn_cmd)engine[ENG_SERVER_CMD])(weap[id].name);
+    return id;
+}
+
+/* Melee weapons: the crowbar, the pipe wrench, knives, and any other
+ * weapon of the first slot but the medkit and the barnacle grapple. */
+int weapons_is_melee(int id)
+{
+    if (id <= 0 || id >= MAX_WEAPONS || !weap[id].name[0])
+        return 0;
+    if (!strcmp(weap[id].name, "weapon_crowbar") || !strcmp(weap[id].name, "weapon_pipewrench") ||
+        strstr(weap[id].name, "knife"))
+        return 1;
+    return weap[id].bucket == 0 && !strstr(weap[id].name, "medkit") &&
+           !strstr(weap[id].name, "grapple");
+}
+
+/* The weapon on your hip: the crowbar, else the pipe wrench, else any other
+ * owned melee weapon. */
+int weapons_melee(void)
+{
+    static const char *const pref[] = {"weapon_crowbar", "weapon_pipewrench"};
+    unsigned k;
+    int id;
+
+    for (k = 0; k < sizeof(pref) / sizeof(pref[0]); k++)
+        for (id = 1; id < MAX_WEAPONS; id++)
+            if (owned(id) && !strcmp(weap[id].name, pref[k]))
+                return id;
+    for (id = 1; id < MAX_WEAPONS; id++)
+        if (owned(id) && weapons_is_melee(id))
+            return id;
     return 0;
 }

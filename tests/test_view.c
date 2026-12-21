@@ -5,6 +5,11 @@
 #include "../game/vkvr_hud.c"
 #include "../game/vkvr_hands.c"
 #include "../game/vkvr_mirror.c"
+#include "../game/vkvr_haptics.c"
+#include "../game/vkvr_grips.c"
+#include "../game/vkvr_offhand.c"
+#include "../game/vkvr_gestures.c"
+#include "../game/vkvr_cursor.c"
 #include <assert.h>
 static char fake_ent[3000];
 static void *fake_get_viewmodel(void) { return fake_ent; }
@@ -25,6 +30,37 @@ static void fake_player(int i, float x, float y, float z, int msg)
     memcpy(fake_pl[i] + ENT_ORIGIN, o, 12);
     memcpy(fake_pl[i] + ENT_MODEL, &model, sizeof(model));
     memcpy(fake_pl[i] + ENT_MESSAGENUM, &msg, 4);
+}
+static void *ev_args_seen;
+static void fake_event(void *args) { ev_args_seen = args; }
+static char server_cmd[64];
+static int fake_server_cmd(const char *c) { snprintf(server_cmd, sizeof(server_cmd), "%s", c); return 0; }
+static char client_cmd[64];
+static int fake_client_cmd(const char *c) { snprintf(client_cmd, sizeof(client_cmd), "%s", c); return 0; }
+/* one view with the given buttons and hand positions (LOCAL, metres) */
+static void view_with(struct vkvr_shm *sh, uint32_t buttons, const float *l, const float *r)
+{
+    float p[64] = {0, 0, 64, 0, 0, 0, 1, 0, 0, 0, -1, 0, 0, 0, 1, 0.011f};
+    sh->buttons = buttons;
+    memcpy(sh->hand_p[0], l, 12);
+    memcpy(sh->hand_p[1], r, 12);
+    vkx_view(p);
+}
+/* one view with the head at height y (m) and the game's view height vh,
+ * eye at z; ref_params onground / waterlevel.  Returns the camera z. */
+static float view_at(struct vkvr_shm *sh, uint32_t buttons, const float *l, const float *r,
+                     float y, float vh, int ground, int water, float z)
+{
+    float p[64] = {0, 0, z, 0, 0, 0, 1, 0, 0, 0, -1, 0, 0, 0, 1, 0.011f};
+    p[30] = vh;
+    memcpy(p + 20, &ground, 4);
+    memcpy(p + 21, &water, 4);
+    sh->pose_p[1] = y;
+    sh->buttons = buttons;
+    memcpy(sh->hand_p[0], l, 12);
+    memcpy(sh->hand_p[1], r, 12);
+    vkx_view(p);
+    return p[2];
 }
 static unsigned char *fake_tm;
 static void *fake_text_message_get(const char *n) { return fake_tm; }
@@ -72,7 +108,7 @@ int main(void)
         sh.eye_q[0][3] = sh.eye_q[1][3] = 1;
         shm = &sh;
         for (it = 0; it < 200; it++) {
-            float p[16] = {pl[0], pl[1], 64, 0, 0, 0, 1, 0, 0, 0, -1, 0, 0, 0, 1, dt};
+            float p[64] = {pl[0], pl[1], 64, 0, 0, 0, 1, 0, 0, 0, -1, 0, 0, 0, 1, dt};
             float fm, sm, y;
             sh.pose_p[2] = it ? -0.5f : 0.0f; /* first frame sets the origin */
             vkx_view(p);
@@ -156,7 +192,7 @@ int main(void)
         /* weapon recoil script: the server forces the angles we sent (the
          * aim, 90 deg off the head) plus a kick; the view must not follow */
         for (it = 0; it < 4; it++) {
-            float p[16];
+            float p[64];
             eng_ang[1] = vr_angles[1] + 2;
             memset(cmd, 0, sizeof(cmd));
             vkx_create_move(0.011f, cmd, 1);
@@ -183,7 +219,7 @@ int main(void)
     { /* label position: a point 100 units in front of the head's view lands
        * 100/39.37 m along the head's -Z in LOCAL space */
         static struct vkvr_shm sh;
-        float p[16] = {0, 0, 64, 0, 0, 0, 1, 0, 0, 0, -1, 0, 0, 0, 1, 0};
+        float p[64] = {0, 0, 64, 0, 0, 0, 1, 0, 0, 0, -1, 0, 0, 0, 1, 0};
         float q[4] = {0, 0, 0, 1}, pos[3] = {0.1f, 1.6f, -0.2f};
         status_val[1] = 0; /* no player: use the laser hit */
         snprintf(status_line[0], STATUS_MAX, "monster");
@@ -242,7 +278,7 @@ int main(void)
     { /* a monster (entity 3, box 32x32x72 from its feet) under the laser hit:
        * the label is about it, and follows it after the laser leaves */
         static struct vkvr_shm sh;
-        float p[16] = {0, 0, 64, 0, 0, 0, 1, 0, 0, 0, -1, 0, 0, 0, 1, 0};
+        float p[64] = {0, 0, 64, 0, 0, 0, 1, 0, 0, 0, -1, 0, 0, 0, 1, 0};
         float q[4] = {0, 0, 0, 1}, pos[3] = {0, 0, 0};
         float mn[3] = {-16, -16, 0}, mx[3] = {16, 16, 72}, x0;
         fake_player(1, 0, 0, 0, 5);
@@ -284,6 +320,391 @@ int main(void)
         mq.p[2] = -1, mq.p[0] = 1; /* its centre on the right edge: left half shows */
         assert(mirror_project(&mq, &me, d, sr));
         assert(d[2] == 1000 && sr[2] == 100 && sr[0] == 0);
+    }
+    { /* two-handed aim: the gun points from the right hand through the
+       * left, the right hand's up stays up */
+        float r[3] = {0.16f, -0.25f, -0.35f}, l[3] = {0.10f, -0.17f, -0.62f};
+        float q[4] = {0, 0, 0, 1}, m[3][3], f[3], len = 0;
+        int k;
+        for (k = 0; k < 3; k++)
+            f[k] = l[k] - r[k], len += f[k] * f[k];
+        len = sqrtf(len);
+        assert(two_hand_aim(r, l, q));
+        quat_matrix(q, m);
+        for (k = 0; k < 3; k++)
+            assert(fabsf(-m[k][2] - f[k] / len) < 1e-4f);
+        assert(m[1][1] > 0.9f && fabsf(m[1][0]) < 1e-4f); /* no roll added */
+        {   /* left hand behind the gun, or right on it: no change */
+            float l2[3] = {0.10f, -0.20f, -0.10f}, l3[3] = {0.17f, -0.25f, -0.38f};
+            float q2[4] = {0, 0, 0, 1};
+            assert(!two_hand_aim(r, l2, q2) && q2[3] == 1);
+            assert(!two_hand_aim(r, l3, q2) && q2[3] == 1);
+        }
+        {   /* mat_quat inverts quat_matrix */
+            float q3[4] = {0.1f, -0.7f, 0.2f, 0.67f}, q4[4], n = 0, x[3], y[3], z[3];
+            for (k = 0; k < 4; k++)
+                n += q3[k] * q3[k];
+            for (k = 0; k < 4; k++)
+                q3[k] /= sqrtf(n);
+            quat_matrix(q3, m);
+            for (k = 0; k < 3; k++)
+                x[k] = m[k][0], y[k] = m[k][1], z[k] = m[k][2];
+            mat_quat(x, y, z, q4);
+            for (k = 0; k < 4; k++)
+                assert(fabsf(fabsf(q3[k]) - fabsf(q4[k])) < 1e-4f);
+        }
+    }
+    { /* entity angles from axes: the studio convention of place_viewmodel */
+        float ax[3][3], an[3];
+        angle_axes(20, 135, 10, ax);
+        axes_angles(ax, an);
+        assert(fabsf(an[0] + 20) < 1e-3f && fabsf(an[1] - 135) < 1e-3f && fabsf(an[2] - 10) < 1e-3f);
+    }
+    { /* weapon grips file lines */
+        char model[64];
+        float v[5];
+        assert(grips_parse_line("models/v_9mmar.mdl 4 -6 -10 2 -1.5\n", model, v));
+        assert(!strcmp(model, "models/v_9mmar.mdl") && v[0] == 4 && v[2] == -10 && v[4] == -1.5f);
+        assert(grips_parse_line("  models/v_rpg.mdl 1 2 3", model, v) && v[3] == 0 && v[4] == 0);
+        assert(!grips_parse_line("# models/v_rpg.mdl 1 2 3", model, v));
+        assert(!grips_parse_line("models/v_rpg.mdl 1 2", model, v));
+        assert(!grips_parse_line("models/v_rpg.mdl 1 2 3 4", model, v));
+        {
+            float def[3] = {4, -6, -10}, off[3], ang[2];
+            assert(!grips_get("models/v_nothing.mdl", def, off, ang));
+            assert(off[0] == 4 && off[2] == -10 && ang[0] == 0);
+        }
+    }
+    { /* buzz: the local player's weapon events, each slot its own feel */
+        static struct vkvr_shm sh;
+        int args[16] = {0, 1}, i;
+        void (*w)(void *);
+        fake_player(1, 0, 0, 0, 5); /* entity 1 = me */
+        fake_eng[ENG_GET_LOCAL_PLAYER] = (void *)fake_local;
+        haptics_attach(&sh);
+        w = (void (*)(void *))haptics_wrap_event("events/shotgun1.sc", (void *)fake_event);
+        assert((void *)w != (void *)fake_event);
+        assert(haptics_wrap_event("events/shotgun1.sc", (void *)fake_event) == (void *)w);
+        w(args);
+        assert(ev_args_seen == args && sh.haptic[1].seq == 1 && sh.haptic[1].amplitude == 0.9f);
+        assert(sh.haptic[0].seq == 0);
+        args[1] = 2; /* someone else's shot */
+        w(args);
+        assert(sh.haptic[1].seq == 1);
+        args[1] = 1;
+        haptics_two_handed(1);
+        w(args);
+        assert(sh.haptic[0].seq == 1 && sh.haptic[1].seq == 2);
+        haptics_two_handed(0);
+        /* every slot reaches its own entry */
+        for (i = 0; i < MAX_EVENTS; i++) {
+            ev[i].real = fake_event;
+            ev[i].amplitude = i / 100.0f;
+            ev_fn[i](args);
+            assert(sh.haptic[1].amplitude == i / 100.0f);
+        }
+        {
+            unsigned char dmg[2] = {5, 10};
+            uint32_t s0 = sh.haptic[0].seq;
+            haptics_damage(dmg, 2);
+            assert(sh.haptic[0].seq == s0 + 1 && fabsf(sh.haptic[0].amplitude - 0.675f) < 1e-4f);
+        }
+        haptics_attach(NULL);
+    }
+    { /* left grip: near the gun it is the second hand, else the flashlight;
+       * right grip over the shoulder: crowbar, then back to the gun */
+        static struct vkvr_shm sh;
+        float r[3] = {0.16f, -0.25f, -0.35f}, near[3] = {0.10f, -0.17f, -0.62f};
+        float far[3] = {-0.3f, -0.3f, -0.3f};
+        unsigned char cmd[52];
+        sh.pose_valid = 1;
+        sh.pose_q[3] = 1;
+        sh.eye_q[0][3] = sh.eye_q[1][3] = 1;
+        sh.hand_valid[0] = sh.hand_valid[1] = 1;
+        sh.hand_q[0][3] = sh.hand_q[1][3] = 1;
+        shm = &sh;
+        fake_eng[ENG_PM_TRACELINE] = NULL;
+        fake_eng[ENG_SERVER_CMD] = (void *)fake_server_cmd;
+        fake_eng[ENG_CLIENT_CMD] = (void *)fake_client_cmd;
+        view_with(&sh, 0, near, r);
+        view_with(&sh, VKVR_BTN_FLASHLIGHT, near, r);
+        assert(two_hand && !flash_req && sh.haptic[0].seq);
+        memset(cmd, 0, sizeof(cmd));
+        vkx_create_move(0.011f, cmd, 1);
+        assert(cmd[UC_IMPULSE] == 0);
+        assert(vr_angles[0] < -5); /* aims up along the hands, not ahead */
+        view_with(&sh, 0, near, r);
+        assert(!two_hand);
+        view_with(&sh, VKVR_BTN_FLASHLIGHT, far, r); /* away from the head: nothing */
+        assert(!two_hand && !flash_req);
+        {
+            float lamp[3] = {0.02f, 0.14f, -0.05f}; /* on top of the head */
+            view_with(&sh, 0, lamp, r);
+            view_with(&sh, VKVR_BTN_FLASHLIGHT, lamp, r);
+        }
+        assert(!two_hand && flash_req);
+        memset(cmd, 0, sizeof(cmd));
+        vkx_create_move(0.011f, cmd, 1);
+        assert(cmd[UC_IMPULSE] == 100 && !flash_req);
+        view_with(&sh, 0, far, r);
+        strcpy(weap[1].name, "weapon_crowbar");
+        strcpy(weap[5].name, "weapon_9mmAR");
+        weap[1].known = weap[1].owned = weap[5].known = weap[5].owned = 1;
+        {   /* the weapon in hand from CurWeapon: state, id (short), clips */
+            unsigned char cw[11] = {0, 1, 0, 5, 0, 0, 0, 0, 0, 0, 0};
+            msg_curweapon("CurWeapon", 11, cw);  /* not current: ignored */
+            assert(cur_weapon == 0);
+            cw[0] = 1, cw[1] = 5;
+            msg_curweapon("CurWeapon", 11, cw);
+            assert(cur_weapon == 5 && weapons_current() == 5);
+        }
+        /* crowbar from the hip (the bridge sends VKVR_BTN_MELEE), the gun
+         * back on release */
+        view_with(&sh, VKVR_BTN_MELEE, far, r);
+        assert(select_id == 1 && !strcmp(server_cmd, "weapon_crowbar"));
+        memset(cmd, 0, sizeof(cmd));
+        vkx_create_move(0.011f, cmd, 1);
+        assert(cmd[UC_WEAPONSELECT] == 1);
+        cur_weapon = 1;
+        view_with(&sh, VKVR_BTN_MELEE, far, r);
+        view_with(&sh, 0, far, r);
+        assert(select_id == 5 && !strcmp(server_cmd, "weapon_9mmAR"));
+        cur_weapon = 0; /* weapon in hand unknown: back with lastinv */
+        view_with(&sh, VKVR_BTN_MELEE, far, r);
+        view_with(&sh, 0, far, r);
+        assert(!strcmp(client_cmd, "lastinv"));
+        cur_weapon = 0;
+        select_id = 0;
+        /* the backpack out: Sven Co-op's inventory; again with a menu up:
+         * closed */
+        view_with(&sh, VKVR_BTN_PACK, far, r);
+        assert(!strcmp(client_cmd, "inventory"));
+        view_with(&sh, 0, far, r);
+        menu_up = 1;
+        view_with(&sh, VKVR_BTN_PACK, far, r);
+        assert(!strcmp(client_cmd, "-inventory"));
+        view_with(&sh, 0, far, r);
+        menu_up = 0;
+    }
+    { /* body gestures, the pure parts */
+        float head[3] = {0, 0, 0}, out[3] = {-0.3f, 0, -0.35f}, in[3] = {0.1f, 0, -0.3f};
+        float a[3], d[3] = {-1, 0, 0}, d2[3] = {0, 1, -1};
+        struct gest_swing sw = {0};
+        float tip[3] = {0, 0, -0.5f};
+        int k, starts = 0;
+
+        assert(!gest_crouch(0, -0.29f, 0.3f) && gest_crouch(0, -0.31f, 0.3f));
+        assert(gest_crouch(1, -0.26f, 0.3f) && !gest_crouch(1, -0.24f, 0.3f));
+        assert(!gest_crouch(0, -1.0f, 0)); /* off */
+        assert(gest_eye(28) == 64 && gest_eye(12) == 30 && gest_eye(-6) == 30);
+        assert(gest_reach(0, head, out, 0.45f) && !gest_reach(0, head, in, 0.45f));
+        assert(!gest_reach(0, head, out, 0.47f) && gest_reach(1, head, out, 0.47f));
+        assert(!gest_reach(0, head, out, 0));
+        assert(gest_at_head(head, (float[3]){0.05f, 0.15f, -0.08f}) && !gest_at_head(head, in));
+        assert(!gest_at_head(head, (float[3]){-0.15f, 0.0f, 0.02f}));  /* beside: no */
+        assert(!gest_at_head(head, (float[3]){0.0f, 0.15f, 0.25f}));   /* behind: no */
+        gest_dir_angles(d, 0, 90, a);       /* to the left: yaw +90 */
+        assert(fabsf(a[0]) < 1e-4f && fabsf(a[1] - 180) < 1e-3f && a[2] == 0);
+        gest_dir_angles(d2, 0.5f, 0, a);    /* 45 up = pitch -45, yaw0 taken off */
+        assert(fabsf(a[0] + 45) < 1e-3f && fabsf(a[1] + 0.5f * 180 / M_PI) < 1e-3f);
+        /* swing: 1 m/s is no swing, 4 m/s is one, held for a moment; the next
+         * needs a slow-down first */
+        assert(!gest_swing_update(&sw, tip, 10.0, 2.5f));
+        for (k = 1; k <= 5; k++) {
+            tip[0] += 0.02f * 1.0f; /* 1 m/s */
+            starts += gest_swing_update(&sw, tip, 10.0 + 0.02 * k, 2.5f);
+        }
+        assert(!starts && sw.armed);
+        for (k = 6; k <= 10; k++) {
+            tip[0] += 0.02f * 4.0f; /* 4 m/s */
+            starts += gest_swing_update(&sw, tip, 10.0 + 0.02 * k, 2.5f);
+        }
+        assert(starts == 1 && gest_swing_held(&sw, 10.21) && !gest_swing_held(&sw, 10.4));
+        assert(!gest_swing_update(&sw, tip, 10.205, 2.5f)); /* too soon: no sample */
+        assert(!gest_swing_update(&sw, tip, 11.0, 2.5f) && !sw.armed); /* gap: restart */
+        assert(!gest_swing_update(&sw, tip, 11.0, 0) && !sw.have);     /* off */
+        {   /* not strokes: a wrist flick (fast, 10 cm), a fast jiggle (3 m/s
+             * back and forth), walking (slow) */
+            double t = 20.0;
+            starts = 0;
+            gest_swing_update(&sw, tip, t, 2.5f);
+            for (k = 0; k < 5; k++)
+                starts += gest_swing_update(&sw, tip, t += 0.02, 2.5f); /* still */
+            for (k = 0; k < 2; k++) {
+                tip[1] += 0.05f; /* 2.5 m/s... */
+                starts += gest_swing_update(&sw, tip, t += 0.02, 2.5f);
+            }
+            tip[1] += 0.06f; /* ...3 m/s, but only 16 cm in all */
+            starts += gest_swing_update(&sw, tip, t += 0.02, 2.5f);
+            assert(!starts);
+            for (k = 0; k < 20; k++) {
+                tip[0] += (k & 1) ? -0.06f : 0.06f;
+                starts += gest_swing_update(&sw, tip, t += 0.02, 2.5f);
+            }
+            assert(!starts);
+            for (k = 0; k < 40; k++) {
+                tip[2] += 0.02f; /* 1 m/s */
+                starts += gest_swing_update(&sw, tip, t += 0.02, 2.5f);
+            }
+            assert(!starts);
+            /* then a real stroke: 4 m/s for 0.15 s */
+            for (k = 0; k < 8; k++) {
+                tip[0] += 0.08f;
+                starts += gest_swing_update(&sw, tip, t += 0.02, 2.5f);
+            }
+            assert(starts == 1);
+        }
+    }
+    { /* crouching for real, crouch-jump, reaching out to use, swinging */
+        static struct vkvr_shm sh;
+        float r[3] = {0.16f, -0.25f, -0.35f}, l[3] = {-0.15f, -0.3f, -0.1f};
+        float reach[3] = {-0.3f, -0.1f, -0.6f}, z;
+        unsigned char cmd[52];
+        uint16_t in;
+        int k;
+
+        sh.pose_valid = 1;
+        sh.pose_q[3] = 1;
+        sh.eye_q[0][3] = sh.eye_q[1][3] = 1;
+        sh.hand_valid[0] = sh.hand_valid[1] = 1;
+        sh.hand_q[0][3] = sh.hand_q[1][3] = 1;
+        sh.crouch_drop = 0.3f;
+        sh.use_reach = 0.45f;
+        sh.swing_speed = 2.5f;
+        sh.crouch_jump = 1;
+        shm = &sh;
+        yaw0_set = 0;
+        cur_weapon = 5; /* the 9mmAR */
+        /* standing: the camera is the game's eye */
+        z = view_at(&sh, 0, l, r, 0, 28, 1, 0, 64);
+        assert(fabsf(z - 64) < 1e-3f && !crouch_on);
+        memset(cmd, 0, sizeof(cmd));
+        vkx_create_move(0.011f, cmd, 1);
+        memcpy(&in, cmd + UC_BUTTONS, 2);
+        assert(!(in & (1 << 2)) && !(in & (1 << 5)) && !(in & 1));
+        /* head 0.4 m down: duck.  The game ducks (view height 12, eye 34
+         * lower); the camera stays with the head, eased under the hull top */
+        z = view_at(&sh, 0, l, r, -0.4f, 28, 1, 0, 64);
+        assert(crouch_on && duck_follow && z < 64 - 0.4f * UNITS_PER_M + 0.1f);
+        memset(cmd, 0, sizeof(cmd));
+        vkx_create_move(0.011f, cmd, 1);
+        memcpy(&in, cmd + UC_BUTTONS, 2);
+        assert(in & (1 << 2));
+        for (k = 0; k < 100; k++)
+            z = view_at(&sh, 0, l, r, -0.4f, 12, 1, 0, 30);
+        assert(fabsf(z - GEST_DUCK_CAP) < 0.1f);
+        /* deeper than the hull: the head itself */
+        for (k = 0; k < 100; k++)
+            z = view_at(&sh, 0, l, r, -1.0f, 12, 1, 0, 30);
+        assert(fabsf(z - (64 - UNITS_PER_M)) < 0.1f);
+        /* up again but stuck under a ceiling (still ducked): kept under it */
+        for (k = 0; k < 100; k++)
+            z = view_at(&sh, 0, l, r, 0, 12, 1, 0, 30);
+        assert(!crouch_on && duck_follow && fabsf(z - GEST_DUCK_CAP) < 0.1f);
+        /* out from under it: standing, eased back to the head */
+        for (k = 0; k < 100; k++)
+            z = view_at(&sh, 0, l, r, 0, 28, 1, 0, 64);
+        assert(!duck_follow && fabsf(z - 64) < 0.1f);
+        /* ducking with the button: the game's own view */
+        z = view_at(&sh, VKVR_BTN_DUCK, l, r, -0.4f, 12, 1, 0, 30);
+        assert(!duck_follow && fabsf(z - (30 - 0.4f * UNITS_PER_M)) < 0.1f);
+        z = view_at(&sh, 0, l, r, 0, 28, 1, 0, 64);
+        /* jump held: ducks in the air, not on the ground or swimming */
+        view_at(&sh, VKVR_BTN_JUMP, l, r, 0, 28, 0, 0, 64);
+        memset(cmd, 0, sizeof(cmd));
+        vkx_create_move(0.011f, cmd, 1);
+        memcpy(&in, cmd + UC_BUTTONS, 2);
+        assert((in & (1 << 1)) && (in & (1 << 2)));
+        view_at(&sh, VKVR_BTN_JUMP, l, r, 0, 28, 1, 0, 64);
+        memset(cmd, 0, sizeof(cmd));
+        vkx_create_move(0.011f, cmd, 1);
+        memcpy(&in, cmd + UC_BUTTONS, 2);
+        assert(!(in & (1 << 2)));
+        view_at(&sh, VKVR_BTN_JUMP, l, r, 0, 28, 0, 2, 64);
+        memset(cmd, 0, sizeof(cmd));
+        vkx_create_move(0.011f, cmd, 1);
+        memcpy(&in, cmd + UC_BUTTONS, 2);
+        assert(!(in & (1 << 2)));
+        /* left hand reached out: use, looking at the hand; a buzz */
+        {
+            uint32_t buzz = sh.haptic[0].seq;
+            float ang[3];
+            view_at(&sh, 0, reach, r, 0, 28, 1, 0, 64);
+            assert(use_on && sh.haptic[0].seq != buzz);
+            memset(cmd, 0, sizeof(cmd));
+            vkx_create_move(0.011f, cmd, 1);
+            memcpy(&in, cmd + UC_BUTTONS, 2);
+            memcpy(ang, cmd + UC_VIEWANGLES, 12);
+            assert(in & (1 << 5));
+            assert(fabsf(ang[1] - vr_angles[1] - 26.565f) < 0.05f); /* atan(0.3/0.6) left */
+            assert(fabsf(ang[0] - 8.48f) < 0.05f);                 /* a bit down */
+            /* shooting meanwhile: the gun keeps its aim */
+            view_at(&sh, VKVR_BTN_ATTACK, reach, r, 0, 28, 1, 0, 64);
+            memset(cmd, 0, sizeof(cmd));
+            vkx_create_move(0.011f, cmd, 1);
+            memcpy(ang, cmd + UC_VIEWANGLES, 12);
+            assert(!memcmp(ang, vr_angles, 12));
+        }
+        /* not with the hand on the gun or two-handed, nor close in */
+        {
+            float near[3] = {0.10f, -0.17f, -0.62f};
+            view_at(&sh, 0, near, r, 0, 28, 1, 0, 64);
+            assert(!use_on);
+            view_at(&sh, 0, l, r, 0, 28, 1, 0, 64);
+            assert(!use_on);
+        }
+        /* a swing with the crowbar in hand: attack, towards the club */
+        swing.have = 1;
+        swing.n = 1;
+        swing.s[0].t = now_s();
+        swing.until = now_s() + 5;
+        cur_weapon = 1;
+        view_at(&sh, 0, l, r, 0, 28, 1, 0, 64);
+        assert(swing_on);
+        memset(cmd, 0, sizeof(cmd));
+        vkx_create_move(0.011f, cmd, 1);
+        memcpy(&in, cmd + UC_BUTTONS, 2);
+        assert((in & 1) && !memcmp(cmd + UC_VIEWANGLES, swing_angles, 12));
+        assert(swing_angles[1] < vr_angles[1]); /* tip right of the head */
+        /* not with a gun */
+        weap[5].bucket = 2;
+        cur_weapon = 5;
+        view_at(&sh, 0, l, r, 0, 28, 1, 0, 64);
+        assert(!swing_on && !swing.have);
+        assert(weapons_is_melee(1) && !weapons_is_melee(5) && !weapons_is_melee(0));
+        cur_weapon = 0;
+    }
+    { /* menus: panel position to window pixel; while the menu has the
+       * triggers they do not shoot */
+        static struct vkvr_shm sh;
+        float uv[2] = {0.5f, 0.25f}, lo[2] = {-0.2f, 1.5f};
+        float r[3] = {0.16f, -0.25f, -0.35f}, l[3] = {-0.15f, -0.3f, -0.1f};
+        unsigned char cmd[52];
+        uint16_t in;
+        int x, y;
+
+        cursor_pixel(uv, 1281, 721, &x, &y);
+        assert(x == 640 && y == 180);
+        cursor_pixel(lo, 1280, 720, &x, &y);
+        assert(x == 0 && y == 719);
+        assert(cursor_frame(NULL) == 0 && !cursor_owns_triggers());
+        sh.pose_valid = 1;
+        sh.pose_q[3] = 1;
+        sh.eye_q[0][3] = sh.eye_q[1][3] = 1;
+        sh.hand_valid[0] = sh.hand_valid[1] = 1;
+        sh.hand_q[0][3] = sh.hand_q[1][3] = 1;
+        shm = &sh;
+        view_at(&sh, VKVR_BTN_ATTACK | VKVR_BTN_ATTACK2 | VKVR_BTN_JUMP, l, r, 0, 28, 1, 0, 64);
+        owns = 1; /* as cursor_frame sets it */
+        memset(cmd, 0, sizeof(cmd));
+        vkx_create_move(0.011f, cmd, 1);
+        memcpy(&in, cmd + UC_BUTTONS, 2);
+        assert(!(in & 1) && !(in & (1 << 11)) && (in & (1 << 1)));
+        owns = 0;
+        memset(cmd, 0, sizeof(cmd));
+        vkx_create_move(0.011f, cmd, 1);
+        memcpy(&in, cmd + UC_BUTTONS, 2);
+        assert((in & 1) && (in & (1 << 11)));
     }
     puts("view ok");
     return 0;

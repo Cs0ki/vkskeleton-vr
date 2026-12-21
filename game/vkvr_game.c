@@ -15,16 +15,21 @@
  *    with the right controller; right stick turns (snap 45°, or smooth);
  *  - viewmodel: the first-person weapon is drawn at the right controller;
  *  - weapon wheel: the owned weapons and their HUD icons (vkvr_weapons.c)
- *    go to the bridge, which draws the wheel; picks come back here.
+ *    go to the bridge, which draws the wheel; picks come back here;
+ *  - two-handed aim: left grip with the left hand near the gun steadies
+ *    the aim along the line between the hands; on top of the head it is
+ *    the flashlight (a head lamp); the backpack (the bridge's) opens Sven
+ *    Co-op's inventory; right
+ *    grip at the right hip: the crowbar while held;
+ *  - per-weapon grips (vkvr_grips.c), controller buzz (vkvr_haptics.c), a
+ *    hand model on the left controller (vkvr_offhand.c), body gestures
+ *    (vkvr_gestures.c), menus pointed at (vkvr_cursor.c).
+ * Two-handed aim, the backpack, buzz, gestures and per-weapon grips follow
+ * Team Beef's Lambda1VR and CSVR; the code here is new, not theirs.
  *
  * Milestone 5.  Protocol: ../common/vkvr_proto.h
  */
 #define _GNU_SOURCE
-#ifdef _WIN32
-#include "../common/vkvr_os.h"   /* windows.h before vulkan_win32.h */
-#include <vulkan/vulkan.h>
-#include <vulkan/vulkan_win32.h>
-#endif
 #include "vkx.h"
 #include "../common/vkvr_proto.h"
 #include "../common/vkvr_os.h"
@@ -32,19 +37,22 @@
 #include "vkvr_hud.h"
 #include "vkvr_hands.h"
 #include "vkvr_mirror.h"
+#include "vkvr_haptics.h"
+#include "vkvr_grips.h"
+#include "vkvr_offhand.h"
+#include "vkvr_gestures.h"
+#include "vkvr_cursor.h"
 
 #include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#ifndef _WIN32
 #include <dlfcn.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
-#endif
 
 static VkPhysicalDevice g_physdev;
 static VkDevice g_device;
@@ -59,12 +67,8 @@ static PFN_vkCmdBlitImage p_CmdBlitImage;
 static PFN_vkGetFenceStatus p_GetFenceStatus;
 static PFN_vkGetPhysicalDeviceProperties2 p_GetPhysicalDeviceProperties2;
 
-/* connection (render side): Linux socket fd, or Windows pipe handle */
-#ifdef _WIN32
-static HANDLE conn = INVALID_HANDLE_VALUE;
-#else
+/* connection (render side): the bridge socket */
 static int sock_fd = -1;
-#endif
 static struct vkvr_shm *shm;
 static uint32_t img_w, img_h, eye_w, eye_h, hud_w, hud_h;
 static VkImage img[VKVR_IMAGES];
@@ -100,13 +104,31 @@ static float laser_from[3], laser_dir[3];
 
 /* controls (game thread) */
 static float ctl_move[2];
-static uint32_t ctl_buttons, ctl_prev_buttons;
+static uint32_t ctl_buttons;
 static float turn_yaw;            /* stick turning, degrees, added to body */
 static int turn_latched;
 static int vr_angles_valid;
 static float vr_angles[3];        /* aim angles: right hand, else head */
 static int vm_valid;
 static float vm_mat[16];          /* viewmodel: head eye space -> hand */
+static int two_hand;              /* left grip on the gun: aim with both hands */
+static int flash_req;             /* left grip on top of the head: flashlight */
+static int melee_on, melee_back;  /* crowbar drawn from the hip; weapon to go back to (0: lastinv) */
+static uint32_t view_prev_buttons;
+#define TWO_HAND_GRAB_M 0.35f     /* left hand this close to the right: grip */
+#define TWO_HAND_MIN_M 0.10f      /* closer than this the line is too short */
+/* body gestures (vkvr_gestures.c), for create_move */
+static int crouch_on;             /* head low enough: duck */
+static int duck_follow;           /* camera follows the head through the duck */
+static float duck_stand = 64.0f;  /* the game's standing eye above the feet */
+static float duck_cap;            /* eased: keeps the camera under the hull */
+static int in_air;                /* not on the ground, not swimming */
+static int use_on;                /* left hand reached out: use */
+static float use_angles[3];       /* ... towards the left hand */
+static struct gest_swing swing;
+static int swing_on;              /* melee swing: attack, towards the club */
+static float swing_angles[3];
+static int menu_up;               /* the game shows its cursor (vkvr_cursor.c) */
 
 static int select_init;
 static uint32_t select_seen;
@@ -131,51 +153,22 @@ static void return_angles(float *p);
 
 static void vlog(const char *msg) { fprintf(stderr, "vkvr: %s\n", msg); }
 
-#ifdef _WIN32
-#define EXT_MEMORY_HANDLE_TYPE VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT
-#else
 #define EXT_MEMORY_HANDLE_TYPE VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
-#endif
 
 const char *const *vkx_device_extensions(void)
 {
-#ifdef _WIN32
-    static const char *exts[] = {VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME, NULL};
-#else
     static const char *exts[] = {VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME, NULL};
-#endif
     return exts;
 }
 
-#ifdef _WIN32
-/* No stderr in a Windows game: the module's messages go to
- * %TEMP%\vkvr-game.log (next to the renderer's vkskeleton.log). */
-__attribute__((constructor)) static void vkvr_win_log(void)
-{
-    char path[MAX_PATH];
-    DWORD n = GetTempPathA(sizeof(path) - 16, path);
-    if (n && n < sizeof(path) - 16) {
-        strcat(path, "vkvr-game.log");
-        if (freopen(path, "w", stderr))
-            setvbuf(stderr, NULL, _IONBF, 0);
-    }
-}
-#endif
 
 void vkx_on_device(VkInstance instance, VkPhysicalDevice physdev,
                    VkDevice device, VkQueue queue, uint32_t queue_family,
                    PFN_vkGetDeviceProcAddr gdpa)
 {
-#ifdef _WIN32
-    HMODULE lib = GetModuleHandleA("vulkan-1.dll"); /* loaded by the renderer */
-    PFN_vkGetInstanceProcAddr gipa =
-        lib ? (PFN_vkGetInstanceProcAddr)(void *)GetProcAddress(lib, "vkGetInstanceProcAddr")
-            : NULL;
-#else
     void *lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_NOLOAD);
     PFN_vkGetInstanceProcAddr gipa =
         lib ? (PFN_vkGetInstanceProcAddr)dlsym(lib, "vkGetInstanceProcAddr") : NULL;
-#endif
 
     (void)queue;
     g_physdev = physdev;
@@ -217,19 +210,11 @@ static void free_images(void)
  * any frame still in flight that references them. */
 static void disconnect(const char *why)
 {
-#ifdef _WIN32
-    if (conn != INVALID_HANDLE_VALUE)
-        CloseHandle(conn);
-    conn = INVALID_HANDLE_VALUE;
-    if (shm)
-        UnmapViewOfFile(shm);
-#else
     if (sock_fd >= 0)
         close(sock_fd);
     sock_fd = -1;
     if (shm)
         munmap(shm, sizeof(*shm));
-#endif
     shm = NULL;
     pend_idx = VKVR_NONE;
     frame_pose_valid = 0;
@@ -242,34 +227,31 @@ static void disconnect(const char *why)
     laser_valid = 0;
     vm_valid = 0;
     select_init = 0;
+    two_hand = 0;
+    melee_on = 0;
+    crouch_on = duck_follow = use_on = swing_on = in_air = 0;
+    duck_cap = 0.0f;
+    swing.have = 0;
+    haptics_two_handed(0);
+    haptics_attach(NULL);
+    offhand_place(NULL, NULL, NULL, 0);
     retiring = 1;
     retire_at = frame_no + 4; /* > FRAMES_IN_FLIGHT */
     next_attempt = now_s() + 2.0;
     vlog(why);
 }
 
-/* A shared-memory handle received from the bridge: fd or NT handle. */
-#ifdef _WIN32
-typedef HANDLE native_t;
-static void native_close(native_t h) { if (h) CloseHandle(h); }
-#else
+/* A shared-memory handle received from the bridge: an fd. */
 typedef int native_t;
 static void native_close(native_t h) { if (h >= 0) close(h); }
-#endif
 
-/* Import one frame image's memory.  Linux: a successful import takes the
- * fd.  Windows: importing an NT handle does not, so it is always closed. */
+/* Import one frame image's memory: a successful import takes the fd. */
 static int import_image(uint32_t i, native_t h, const struct vkvr_setup *su)
 {
     VkExternalMemoryImageCreateInfo emi = {
         VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO};
     VkImageCreateInfo ici = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-#ifdef _WIN32
-    VkImportMemoryWin32HandleInfoKHR imp = {
-        VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR};
-#else
     VkImportMemoryFdInfoKHR imp = {VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR};
-#endif
     VkMemoryDedicatedAllocateInfo dai = {
         VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
     VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
@@ -292,11 +274,7 @@ static int import_image(uint32_t i, native_t h, const struct vkvr_setup *su)
         return 0;
     }
     imp.handleType = EXT_MEMORY_HANDLE_TYPE;
-#ifdef _WIN32
-    imp.handle = h;
-#else
     imp.fd = h;
-#endif
     dai.image = img[i];
     imp.pNext = &dai;
     mai.pNext = &imp;
@@ -305,12 +283,8 @@ static int import_image(uint32_t i, native_t h, const struct vkvr_setup *su)
     mai.allocationSize = su->mem_size[i];
     mai.memoryTypeIndex = su->mem_type_index[i];
     r = p_AllocateMemory(g_device, &mai, NULL, &mem[i]);
-#ifdef _WIN32
-    native_close(h);
-#else
     if (r != VK_SUCCESS)
         native_close(h); /* ownership only moves on success */
-#endif
     if (r != VK_SUCCESS) {
         fprintf(stderr, "vkvr: importing frame image %u failed (%d)\n", i, (int)r);
         return 0;
@@ -318,73 +292,6 @@ static int import_image(uint32_t i, native_t h, const struct vkvr_setup *su)
     return p_BindImageMemory(g_device, img[i], mem[i], 0) == VK_SUCCESS;
 }
 
-#ifdef _WIN32
-/* Under Proton the bridge must run in the game's Wine prefix, so the game
- * starts it: vkvr-bridge.exe next to this plugin DLL.  A second bridge
- * exits by itself (the pipe already exists). */
-static HANDLE bridge_proc; /* the bridge this plugin started */
-
-static void spawn_bridge(void)
-{
-    static int warned, exits;
-    char path[MAX_PATH + 32], dir[MAX_PATH], cmd[MAX_PATH + 40];
-    HMODULE self = NULL;
-    STARTUPINFOA si = {sizeof(si)};
-    PROCESS_INFORMATION pi;
-    char *slash;
-
-    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                            (LPCSTR)(void *)spawn_bridge, &self) ||
-        !GetModuleFileNameA(self, dir, sizeof(dir)) ||
-        !(slash = strrchr(dir, '\\')))
-        return;
-    slash[1] = '\0';
-    if (bridge_proc) {
-        DWORD code = 0;
-        if (WaitForSingleObject(bridge_proc, 0) == WAIT_TIMEOUT)
-            return; /* still starting (SteamVR can take a while) */
-        GetExitCodeProcess(bridge_proc, &code);
-        CloseHandle(bridge_proc);
-        bridge_proc = NULL;
-        if (exits++ < 3)
-            fprintf(stderr, "vkvr: vkvr-bridge exited (%lu), see %%TEMP%%\\vkvr-bridge.log; "
-                    "is SteamVR running (start it before the game)?\n", code);
-    }
-    snprintf(path, sizeof(path), "%svkvr-bridge.exe", dir);
-    if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) {
-        if (!warned++)
-            fprintf(stderr, "vkvr: %s not found; start vkvr-bridge yourself\n", path);
-        return;
-    }
-    snprintf(cmd, sizeof(cmd), "\"%s\"", path);
-    if (CreateProcessA(path, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, dir,
-                       &si, &pi)) {
-        CloseHandle(pi.hThread);
-        bridge_proc = pi.hProcess;
-        fprintf(stderr, "vkvr: started %s\n", path);
-    } else {
-        fprintf(stderr, "vkvr: starting %s failed (%lu)\n", path, GetLastError());
-    }
-}
-
-/* Read exactly n bytes from the pipe within `timeout` seconds. */
-static int pipe_read(void *buf, DWORD n, double timeout)
-{
-    double until = now_s() + timeout;
-    DWORD avail = 0, got = 0;
-
-    for (;;) {
-        if (!PeekNamedPipe(conn, NULL, 0, NULL, &avail, NULL))
-            return 0;
-        if (avail >= n)
-            return ReadFile(conn, buf, n, &got, NULL) && got == n;
-        if (now_s() > until)
-            return 0;
-        Sleep(5);
-    }
-}
-#endif
 
 static void try_connect(VkExtent2D extent)
 {
@@ -397,36 +304,6 @@ static void try_connect(VkExtent2D extent)
     int ok = 1;
 
     next_attempt = now_s() + 2.0;
-#ifdef _WIN32
-    {
-        static double next_spawn;
-        DWORD wrote = 0;
-
-        hello.pid = (uint32_t)GetCurrentProcessId();
-        conn = CreateFileA(VKVR_PIPE_NAME, GENERIC_READ | GENERIC_WRITE, 0, NULL,
-                           OPEN_EXISTING, 0, NULL);
-        if (conn == INVALID_HANDLE_VALUE) {
-            /* no bridge yet: start one (not too often), retry later */
-            if (GetLastError() == ERROR_FILE_NOT_FOUND && now_s() >= next_spawn) {
-                next_spawn = now_s() + 15.0;
-                spawn_bridge();
-            }
-            return;
-        }
-        if (!WriteFile(conn, &hello, sizeof(hello), &wrote, NULL) ||
-            wrote != sizeof(hello)) {
-            disconnect("bridge handshake failed (send)");
-            return;
-        }
-        if (!pipe_read(&su, sizeof(su), 5.0)) {
-            disconnect("bridge handshake failed (recv)");
-            return;
-        }
-        /* the bridge duplicated these into this process */
-        for (i = 0; i < 1 + VKVR_IMAGES; i++)
-            h[i] = (HANDLE)(uintptr_t)su.handle[i];
-    }
-#else
     {
         struct sockaddr_un addr;
         socklen_t addr_len = vkvr_socket_addr(&addr);
@@ -468,7 +345,6 @@ static void try_connect(VkExtent2D extent)
         }
         memcpy(h, CMSG_DATA(cm), sizeof(h));
     }
-#endif
     if (su.magic != VKVR_MAGIC || su.version != VKVR_VERSION ||
         su.image_count != VKVR_IMAGES || su.width > 8192 || su.height > 8192 ||
         !su.eye_w || !su.eye_h || su.hud_w != extent.width ||
@@ -482,19 +358,9 @@ static void try_connect(VkExtent2D extent)
             ok = 0; /* different GPU: images cannot be shared */
     }
     if (ok) {
-#ifdef _WIN32
-        shm = (struct vkvr_shm *)MapViewOfFile(h[0], FILE_MAP_ALL_ACCESS, 0, 0,
-                                                sizeof(*shm));
-        if (!shm || shm->magic != VKVR_MAGIC) {
-            if (shm)
-                UnmapViewOfFile(shm);
-            shm = NULL, ok = 0;
-        }
-#else
         shm = mmap(NULL, sizeof(*shm), PROT_READ | PROT_WRITE, MAP_SHARED, h[0], 0);
         if (shm == MAP_FAILED || shm->magic != VKVR_MAGIC)
             shm = NULL, ok = 0;
-#endif
     }
     native_close(h[0]); /* the mapping stays valid */
     for (i = 0; i < VKVR_IMAGES; i++) {
@@ -657,15 +523,6 @@ void vkx_frame_end(VkCommandBuffer cb, VkImage swap_image, VkFormat format,
         if (!shm)
             return;
     }
-#ifdef _WIN32
-    {
-        DWORD avail;
-        if (!PeekNamedPipe(conn, NULL, 0, NULL, &avail, NULL)) {
-            disconnect("bridge closed the connection");
-            return;
-        }
-    }
-#else
     {
         char c;
         ssize_t n = recv(sock_fd, &c, 1, MSG_DONTWAIT);
@@ -674,7 +531,6 @@ void vkx_frame_end(VkCommandBuffer cb, VkImage swap_image, VkFormat format,
             return;
         }
     }
-#endif
     if (extent.width != hud_w || extent.height != hud_h) {
         disconnect("window resized; reconnecting to the bridge");
         return;
@@ -759,6 +615,7 @@ int vkx_eyes(VkExtent2D *eye_extent, vkx_eye_t eyes[2])
 {
     int e, r, c;
 
+    menu_up = cursor_frame(shm); /* game thread, every frame, menus too */
     if (!shm || !frame_pose_valid || !eye_w)
         return 0;
     eye_extent->width = eye_w;
@@ -819,7 +676,9 @@ static void quat_matrix(const float *q, float m[3][3]) /* row-major */
 void *vkx_client_symbol(const char *name, void *real)
 {
     void *w = weapons_client_symbol(name, real);
-    return w ? w : hands_client_symbol(name, real);
+    if (!w)
+        w = hands_client_symbol(name, real);
+    return w ? w : offhand_client_symbol(name, real);
 }
 
 
@@ -971,7 +830,7 @@ static int place_viewmodel(const float *w)
 
 int vkx_laser(float from[3], float dir[3])
 {
-    if (!laser_valid)
+    if (!laser_valid || menu_up) /* the bridge shows a dot on the menu */
         return 0;
     memcpy(from, laser_from, sizeof(laser_from));
     memcpy(dir, laser_dir, sizeof(laser_dir));
@@ -1172,11 +1031,137 @@ static void label_place(struct vkvr_shm *s, const float *p, const float *q, cons
     s->label_on = 1;
 }
 
+/* Rotation (columns x, y, z) to an x,y,z,w quaternion. */
+static void mat_quat(const float x[3], const float y[3], const float z[3], float *q)
+{
+    float t = x[0] + y[1] + z[2], r;
+    if (t > 0.0f) {
+        r = sqrtf(1.0f + t) * 2.0f;
+        q[3] = 0.25f * r;
+        q[0] = (y[2] - z[1]) / r;
+        q[1] = (z[0] - x[2]) / r;
+        q[2] = (x[1] - y[0]) / r;
+    } else if (x[0] > y[1] && x[0] > z[2]) {
+        r = sqrtf(1.0f + x[0] - y[1] - z[2]) * 2.0f;
+        q[3] = (y[2] - z[1]) / r;
+        q[0] = 0.25f * r;
+        q[1] = (y[0] + x[1]) / r;
+        q[2] = (z[0] + x[2]) / r;
+    } else if (y[1] > z[2]) {
+        r = sqrtf(1.0f + y[1] - x[0] - z[2]) * 2.0f;
+        q[3] = (z[0] - x[2]) / r;
+        q[0] = (y[0] + x[1]) / r;
+        q[1] = 0.25f * r;
+        q[2] = (z[1] + y[2]) / r;
+    } else {
+        r = sqrtf(1.0f + z[2] - x[0] - y[1]) * 2.0f;
+        q[3] = (x[1] - y[0]) / r;
+        q[0] = (z[0] + x[2]) / r;
+        q[1] = (z[1] + y[2]) / r;
+        q[2] = 0.25f * r;
+    }
+}
+
+static void normalize3(float *v)
+{
+    float l = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    if (l > 1e-6f)
+        v[0] /= l, v[1] /= l, v[2] /= l;
+}
+
+/* Two-handed aim (Lambda1VR's weapon stabilisation): the gun points from
+ * the right hand through the left, keeping the right hand's roll.  Only
+ * when the left hand is ahead of the gun; q (right hand) is changed. */
+static int two_hand_aim(const float *right_p, const float *left_p, float *q)
+{
+    float f[3], m[3][3], x[3], y[3], z[3], l;
+    int k;
+    for (k = 0; k < 3; k++)
+        f[k] = left_p[k] - right_p[k];
+    l = sqrtf(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]);
+    if (l < TWO_HAND_MIN_M)
+        return 0;
+    for (k = 0; k < 3; k++)
+        f[k] /= l;
+    quat_matrix(q, m);
+    if (-(f[0] * m[0][2] + f[1] * m[1][2] + f[2] * m[2][2]) < 0.5f)
+        return 0; /* left hand not in front of the gun (60 degrees) */
+    for (k = 0; k < 3; k++)
+        z[k] = -f[k], y[k] = m[k][1]; /* forward is -Z; the hand's up */
+    x[0] = y[1] * z[2] - y[2] * z[1];
+    x[1] = y[2] * z[0] - y[0] * z[2];
+    x[2] = y[0] * z[1] - y[1] * z[0];
+    normalize3(x);
+    y[0] = z[1] * x[2] - z[2] * x[1];
+    y[1] = z[2] * x[0] - z[0] * x[2];
+    y[2] = z[0] * x[1] - z[1] * x[0];
+    mat_quat(x, y, z, q);
+    return 1;
+}
+
+/* Entity angles (studio convention, as place_viewmodel) for world axes
+ * forward, left, up. */
+static void axes_angles(const float ax[3][3], float *a)
+{
+    a[0] = -rad2deg(asinf(fmaxf(-1.0f, fminf(1.0f, -ax[0][2]))));
+    a[1] = rad2deg(atan2f(ax[0][1], ax[0][0]));
+    a[2] = rad2deg(atan2f(ax[1][2], ax[2][2]));
+}
+
+/* The left hand model: hand pose (LOCAL) -> head eye space -> world. */
+static void place_offhand(const float *p, const float *q, const float *pos,
+                          const float *hq, const float *hp, int seq)
+{
+    float rq[4], m[3][3], d[3], e[3], vi[16], org[3], ax[3][3], ang[3];
+    /* the palm sits behind and below the aim pose's origin (metres) */
+    static const float palm[3] = {0.0f, -0.015f, 0.045f};
+    int r, k;
+
+    quat_rel(q, hq, rq);
+    quat_matrix(q, m);
+    for (r = 0; r < 3; r++)
+        d[r] = hp[r] - pos[r];
+    for (r = 0; r < 3; r++)
+        e[r] = m[0][r] * d[0] + m[1][r] * d[1] + m[2][r] * d[2];
+    quat_matrix(rq, m);
+    for (r = 0; r < 3; r++)
+        e[r] = (e[r] + m[r][0] * palm[0] + m[r][1] * palm[1] + m[r][2] * palm[2]) *
+               UNITS_PER_M;
+    view_matrix(p, p + 6, 1, vi);
+    for (r = 0; r < 3; r++)
+        org[r] = vi[r] * e[0] + vi[4 + r] * e[1] + vi[8 + r] * e[2] + vi[12 + r];
+    /* the hand's forward (-Z), left (-X), up (+Y), eye space -> world */
+    for (k = 0; k < 3; k++) {
+        float v[3];
+        for (r = 0; r < 3; r++)
+            v[r] = k == 0 ? -m[r][2] : k == 1 ? -m[r][0] : m[r][1];
+        for (r = 0; r < 3; r++)
+            ax[k][r] = vi[r] * v[0] + vi[4 + r] * v[1] + vi[8 + r] * v[2];
+    }
+    axes_angles(ax, ang);
+    offhand_place(org, ax, ang, seq);
+}
+
+/* The viewmodel's file name ("models/v_9mmar.mdl"), or NULL. */
+static const char *viewmodel_name(void)
+{
+    void *const *eng = weapons_engine();
+    char *ent;
+    void *model;
+    if (!eng || !eng[ENG_GET_VIEWMODEL] ||
+        !(ent = ((void *(*)(void))eng[ENG_GET_VIEWMODEL])()))
+        return NULL;
+    memcpy(&model, ent + ENT_MODEL, sizeof(model));
+    return model ? (const char *)model : NULL; /* model_t.name[64] first */
+}
+
 void vkx_view(float *p)
 {
     struct vkvr_shm *s = shm;
 
     vrview_register();
+    grips_register();
+    haptics_attach(s && s->pose_valid ? s : NULL);
 
     return_angles(p);
     float q[4], pos[3], eq[2][4], ep[2][3], tan[2][4], mv[2], tn[2];
@@ -1225,12 +1210,63 @@ void vkx_view(float *p)
         yaw0_set = 0; /* where the head is now becomes the body's forward */
     memcpy(ctl_move, mv, sizeof(ctl_move));
     ctl_buttons = buttons;
+    {
+        uint32_t pressed = buttons & ~view_prev_buttons;
+        uint32_t released = view_prev_buttons & ~buttons;
+        /* left grip: on the gun (hands close) it steadies the aim; on top
+         * of the head (a strap-on head lamp) it switches the flashlight */
+        if (pressed & VKVR_BTN_FLASHLIGHT) {
+            float d2 = 0;
+            int r;
+            for (r = 0; r < 3; r++)
+                d2 += (hp[0][r] - hp[1][r]) * (hp[0][r] - hp[1][r]);
+            if (hv[0] && hv[1] && d2 < TWO_HAND_GRAB_M * TWO_HAND_GRAB_M) {
+                two_hand = 1;
+                haptic(0, 0.3f, 0.03f);
+            } else if (hv[0] && gest_at_head(pos, hp[0])) {
+                flash_req = 1;
+                haptic(0, 0.2f, 0.02f);
+            }
+        }
+        if (!(buttons & VKVR_BTN_FLASHLIGHT))
+            two_hand = 0;
+        /* right grip at the right hip: the melee weapon, the gun back in
+         * hand when you let go */
+        if (pressed & VKVR_BTN_MELEE) {
+            int id = weapons_melee(), cur = weapons_current();
+            if (id && id != cur) {
+                melee_on = 1;
+                melee_back = cur;
+                select_id = weapons_select_id(id);
+                haptic(1, 0.7f, 0.06f);
+            }
+        }
+        /* the backpack pulled out: Sven Co-op's inventory menu, pointed at
+         * like any menu; pulled again while a menu is up: closed */
+        if (pressed & VKVR_BTN_PACK) {
+            void *const *eng = weapons_engine();
+            if (eng)
+                ((int (*)(const char *))eng[20])(menu_up ? "-inventory" : "inventory");
+        }
+        if ((released & VKVR_BTN_MELEE) && melee_on) {
+            void *const *eng = weapons_engine();
+            int id = weapons_select_id(melee_back);
+            if (id)
+                select_id = id;
+            else if (eng)
+                ((int (*)(const char *))eng[20])("lastinv"); /* pfnClientCmd */
+            melee_on = 0;
+        }
+        view_prev_buttons = buttons;
+    }
     /* right stick turns the body */
     if (s->smooth_turn) {
-        if (fabsf(tn[0]) > 0.15f)
-            turn_yaw -= tn[0] * 120.0f * p[15];
+        if (fabsf(tn[0]) > 0.15f) /* past the dead zone, from 0 up */
+            turn_yaw -= (tn[0] - copysignf(0.15f, tn[0])) / 0.85f *
+                        (s->turn_speed > 0 ? s->turn_speed : 120.0f) * p[15];
     } else if (!turn_latched && fabsf(tn[0]) > 0.7f) {
-        turn_yaw -= tn[0] > 0 ? 45.0f : -45.0f;
+        float a = s->snap_angle > 0 ? s->snap_angle : 45.0f;
+        turn_yaw -= tn[0] > 0 ? a : -a;
         turn_latched = 1;
     } else if (fabsf(tn[0]) < 0.3f) {
         turn_latched = 0;
@@ -1293,7 +1329,28 @@ void vkx_view(float *p)
         p[0] += room_left[0];
         p[1] += room_left[1];
     }
-    p[2] += dy * UNITS_PER_M;
+    {   /* Real crouching ducks the player (create_move).  The game's duck
+         * lowers its eye too: while it lasts the camera follows the head
+         * instead, under the top of the ducked hull (vkvr_gestures.h). */
+        float head_u = (dy + s->height) * UNITS_PER_M, vh = p[30], eye = gest_eye(vh), cap_t;
+        int ground, water;
+
+        memcpy(&ground, p + 20, sizeof(ground)); /* ref_params onground */
+        memcpy(&water, p + 21, sizeof(water));   /* waterlevel */
+        in_air = !ground && water < 2;
+        crouch_on = gest_crouch(crouch_on, dy, s->crouch_drop);
+        if (buttons & VKVR_BTN_DUCK)
+            duck_follow = 0; /* ducking with the button: the game's view */
+        else if (crouch_on)
+            duck_follow = 1;
+        else if (duck_follow && eye >= duck_stand - 0.5f)
+            duck_follow = 0; /* standing again (not while stuck under a ceiling) */
+        if (!duck_follow && !(buttons & VKVR_BTN_DUCK) && ground && vh > 20.0f)
+            duck_stand = eye;
+        cap_t = duck_follow ? fminf(0.0f, GEST_DUCK_CAP - (duck_stand + head_u)) : 0.0f;
+        duck_cap += (cap_t - duck_cap) * fminf(1.0f, p[15] * 10.0f);
+        p[2] += head_u + duck_cap + (duck_follow ? duck_stand - eye : 0.0f);
+    }
     /* GoldSrc: pitch positive = down, yaw positive = left, roll positive =
      * tilt right; the mouse still turns the body (p[4]). */
     p[3] = -rad2deg(pitch);
@@ -1330,10 +1387,52 @@ void vkx_view(float *p)
     laser_valid = 0;
     aim_target = 0;
     aim_ent = 0;
+    haptics_two_handed(0);
+    if (hv[1] && hv[0] && two_hand)
+        haptics_two_handed(two_hand_aim(hp[1], hp[0], hq[1]));
+    {   /* left hand reached out (not on the gun): use, towards the hand */
+        int was = use_on, r;
+        float d[3], d2 = 0;
+
+        for (r = 0; r < 3; r++)
+            d2 += (hp[0][r] - hp[1][r]) * (hp[0][r] - hp[1][r]);
+        use_on = hv[0] && !two_hand && !(hv[1] && d2 < TWO_HAND_GRAB_M * TWO_HAND_GRAB_M) &&
+                 gest_reach(use_on, pos, hp[0], s->use_reach);
+        if (use_on) {
+            for (r = 0; r < 3; r++)
+                d[r] = hp[0][r] - pos[r];
+            gest_dir_angles(d, yaw0, body_deg, use_angles);
+            if (!was)
+                haptic(0, 0.25f, 0.02f);
+        }
+    }
+    if (hv[0])
+        place_offhand(p, q, pos, hq[0], hp[0],
+                      (use_on || (buttons & (VKVR_BTN_USE | VKVR_BTN_ATTACK2))) ? 1 : 0);
+    else
+        offhand_place(NULL, NULL, NULL, 0);
     if (hv[1]) {
-        float hy, hpi, hr, rq[4], d[3], rp[3], m[3][3], k[3];
+        float hy, hpi, hr, rq[4], d[3], rp[3], m[3][3], k[3], goff[3], gang[2], mc[3][3];
         int r, c;
 
+        /* swinging a melee weapon hits: attack towards the club's tip */
+        swing_on = 0;
+        if (weapons_is_melee(weapons_current())) {
+            float hm[3][3], tip[3], td[3];
+            double t = now_s();
+
+            quat_matrix(hq[1], hm);
+            for (r = 0; r < 3; r++) {
+                tip[r] = hp[1][r] - hm[r][2] * GEST_CLUB_M; /* along the hand's -Z */
+                td[r] = tip[r] - pos[r];
+            }
+            gest_swing_update(&swing, tip, t, s->swing_speed);
+            swing_on = gest_swing_held(&swing, t);
+            if (swing_on)
+                gest_dir_angles(td, yaw0, body_deg, swing_angles);
+        } else {
+            swing.have = 0;
+        }
         quat_angles(hq[1], &hy, &hpi, &hr);
         vr_angles[0] = -rad2deg(hpi);
         vr_angles[1] = body_deg + rad2deg(hy - yaw0);
@@ -1350,14 +1449,25 @@ void vkx_view(float *p)
             laser_from[r] = rp[r];
             laser_dir[r] = -m[r][2];
         }
-        /* vm = [R | rp] * translate(-vm_offset): the weapon's grip, which
-         * sits at vm_offset in the game's eye space, goes to the hand */
+        /* vm = [R | rp] * Rgrip * translate(-grip): the weapon's grip, which
+         * sits at `grip` in the game's eye space, goes to the hand, turned
+         * by the weapon's correction (vkvr_grips.c; default vm_offset) */
+        grips_get(viewmodel_name(), vmo, goff, gang);
+        {
+            float pr = gang[0] * (float)M_PI / 180.0f, yr = gang[1] * (float)M_PI / 180.0f;
+            float sp = sinf(pr), cp = cosf(pr), sy = sinf(yr), cy = cosf(yr);
+            /* Ry(yaw) * Rx(pitch): pitch up about +X, yaw left about +Y */
+            const float g[3][3] = {{cy, sy * sp, sy * cp}, {0, cp, -sp}, {-sy, cy * sp, cy * cp}};
+            for (r = 0; r < 3; r++)
+                for (c = 0; c < 3; c++)
+                    mc[r][c] = m[r][0] * g[0][c] + m[r][1] * g[1][c] + m[r][2] * g[2][c];
+        }
         memset(vm_mat, 0, sizeof(vm_mat));
         for (r = 0; r < 3; r++) {
             k[r] = rp[r];
             for (c = 0; c < 3; c++) {
-                vm_mat[c * 4 + r] = m[r][c];
-                k[r] -= m[r][c] * vmo[c];
+                vm_mat[c * 4 + r] = mc[r][c];
+                k[r] -= mc[r][c] * goff[c];
             }
             vm_mat[12 + r] = k[r];
         }
@@ -1435,16 +1545,26 @@ void vkx_create_move(float frametime, void *cmd, int active)
     (void)frametime;
     if (!shm || !vr_angles_valid || !active)
         return;
-    memcpy(c + UC_VIEWANGLES, vr_angles, sizeof(vr_angles)); /* aim with the head */
-    if (fabsf(ctl_move[1]) > 0.15f) {
-        memcpy(&f, c + UC_FORWARDMOVE, 4);
-        f += ctl_move[1] * STICK_SPEED;
-        memcpy(c + UC_FORWARDMOVE, &f, 4);
-    }
-    if (fabsf(ctl_move[0]) > 0.15f) {
-        memcpy(&f, c + UC_SIDEMOVE, 4);
-        f += ctl_move[0] * STICK_SPEED;
-        memcpy(c + UC_SIDEMOVE, &f, 4);
+    memcpy(c + UC_VIEWANGLES, vr_angles, sizeof(vr_angles)); /* aim with the right hand */
+    /* gestures aim where they happen: a swing at the club, a reach (unless
+     * shooting) at the left hand */
+    if (swing_on)
+        memcpy(c + UC_VIEWANGLES, swing_angles, sizeof(swing_angles));
+    else if (use_on && !(ctl_buttons & (VKVR_BTN_ATTACK | VKVR_BTN_ATTACK2)))
+        memcpy(c + UC_VIEWANGLES, use_angles, sizeof(use_angles));
+    {
+        /* round dead zone, speed rising from 0 at its edge (no jump), so
+         * slow walking is easy */
+        float l = sqrtf(ctl_move[0] * ctl_move[0] + ctl_move[1] * ctl_move[1]);
+        if (l > 0.15f) {
+            float sc = fminf(1.0f, (l - 0.15f) / 0.85f) / l * STICK_SPEED;
+            memcpy(&f, c + UC_FORWARDMOVE, 4);
+            f += ctl_move[1] * sc;
+            memcpy(c + UC_FORWARDMOVE, &f, 4);
+            memcpy(&f, c + UC_SIDEMOVE, 4);
+            f += ctl_move[0] * sc;
+            memcpy(c + UC_SIDEMOVE, &f, 4);
+        }
     }
     {
         /* room scale: walk the player towards the head; forward/side are
@@ -1465,12 +1585,20 @@ void vkx_create_move(float frametime, void *cmd, int active)
     }
     memcpy(&in, c + UC_BUTTONS, 2);
     for (i = 0; i < sizeof(map) / sizeof(map[0]); i++)
-        if (ctl_buttons & map[i].vr)
-            in |= map[i].in;
+        if ((ctl_buttons & map[i].vr) &&
+            !(cursor_owns_triggers() && (map[i].vr & (VKVR_BTN_ATTACK | VKVR_BTN_ATTACK2))))
+            in |= map[i].in; /* the triggers click menus while the cursor is up */
+    if (crouch_on || (shm->crouch_jump && in_air && (ctl_buttons & VKVR_BTN_JUMP)))
+        in |= 1 << 2; /* IN_DUCK: real crouch; crouch-jump */
+    if (use_on)
+        in |= 1 << 5; /* IN_USE */
+    if (swing_on && !menu_up)
+        in |= 1 << 0; /* IN_ATTACK */
     memcpy(c + UC_BUTTONS, &in, 2);
-    if ((ctl_buttons & VKVR_BTN_FLASHLIGHT) &&
-        !(ctl_prev_buttons & VKVR_BTN_FLASHLIGHT) && !c[UC_IMPULSE])
+    if (flash_req && !c[UC_IMPULSE]) {
         c[UC_IMPULSE] = 100; /* flashlight toggle */
+        flash_req = 0;
+    }
     {
         void *const *eng = weapons_engine();
         if (!aim_lent && eng && eng[ENG_GET_VIEWANGLES] && eng[ENG_SET_VIEWANGLES]) {
@@ -1482,5 +1610,4 @@ void vkx_create_move(float frametime, void *cmd, int active)
     if (select_id && select_id < 256) /* switch now, as the game's own menu does */
         c[UC_WEAPONSELECT] = (unsigned char)select_id;
     select_id = 0;
-    ctl_prev_buttons = ctl_buttons;
 }

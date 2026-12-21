@@ -7,7 +7,6 @@
 # headers (libopenxr-dev / openxr), and the 32-bit runtime libraries the
 # renderer needs (see vkskeleton/README.md).  The 32-bit libraries are found
 # the same way the renderer's build.sh finds them (any multilib layout).
-# Windows / MetaHookSv: see build-windows.sh.
 set -euo pipefail
 cd "$(dirname "$0")"
 [[ -f vkskeleton/src/vkskeleton.c ]] || {
@@ -39,7 +38,9 @@ CFLAGS=(-m32 -O3 -msse2 -fPIC -fno-stack-protector -Wall -Wno-missing-braces)
 
 OBJS=()
 for src in vkskeleton/src/vkskeleton.c game/vkvr_game.c game/vkvr_weapons.c \
-           game/vkvr_hud.c game/vkvr_hands.c game/vkvr_mirror.c; do
+           game/vkvr_hud.c game/vkvr_hands.c game/vkvr_mirror.c \
+           game/vkvr_haptics.c game/vkvr_grips.c game/vkvr_offhand.c \
+           game/vkvr_gestures.c game/vkvr_cursor.c; do
     obj="build/$(basename "${src%.c}").o"
     "$CC" "${CFLAGS[@]}" "${INCLUDES[@]}" -c "$src" -o "$obj"
     OBJS+=("$obj")

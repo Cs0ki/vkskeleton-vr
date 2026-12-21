@@ -10,6 +10,10 @@ void weapons_update(struct vkvr_shm *s);    /* game thread, each frame */
 void weapons_reset_publish(void);           /* new bridge connection */
 /* returns the weapon id for usercmd.weaponselect, 0 for none */
 int weapons_select(uint32_t list, uint32_t index);
+int weapons_current(void);                  /* weapon id in hand, 0 unknown */
+int weapons_is_melee(int id);               /* crowbar, wrench, knife... */
+int weapons_melee(void);                    /* owned melee weapon id, or 0 */
+int weapons_select_id(int id);              /* switch to it: id, or 0 */
 
 struct vkvr_icon;
 /* game files (svencoop_addon, _downloads, svencoop, valve); malloc'd */

@@ -3,15 +3,12 @@
  * (32-bit, inside vkskeleton-vr.so).  Only 32-bit fields, so the layout is
  * identical in both builds.
  *
- * 1. The game connects and sends vkvr_hello.  Linux: the abstract Unix
- *    socket "vkvr-<uid>".  Windows (MetaHookSv, also under Proton): the
- *    named pipe \\.\pipe\vkvr (common/vkvr_os.h).
+ * 1. The game connects to the abstract Unix socket "vkvr-<uid>"
+ *    (common/vkvr_os.h) and sends vkvr_hello.
  * 2. The bridge answers with vkvr_setup plus the handles: [0] shared memory
  *    (struct vkvr_shm), [1..VKVR_IMAGES] exportable VkDeviceMemory
- *    (dedicated) for the frame images.  Linux: file descriptors
- *    (SCM_RIGHTS, OPAQUE_FD).  Windows: NT handles (OPAQUE_WIN32) the
- *    bridge duplicated into the game process (vkvr_hello.pid); their
- *    values are in vkvr_setup.handle.
+ *    (dedicated) for the frame images, as file descriptors
+ *    (SCM_RIGHTS, OPAQUE_FD).
  * 3. Bridge -> game: the current head pose and each eye's pose relative to
  *    the head plus its field of view (pose_seq seqlock).
  *    Game -> bridge: the newest finished frame image (both eyes side by
@@ -26,7 +23,7 @@
 #include <stdint.h>
 
 #define VKVR_MAGIC 0x52564b56u /* "VKVR" */
-#define VKVR_VERSION 11u
+#define VKVR_VERSION 12u
 #define VKVR_IMAGES 3u
 #define VKVR_NONE 0xffffffffu
 
@@ -38,7 +35,11 @@
 #define VKVR_BTN_RELOAD     (1u << 5)
 #define VKVR_BTN_FLASHLIGHT (1u << 6)
 #define VKVR_BTN_RECENTER   (1u << 7)
-#define VKVR_BTN_WHEEL      (1u << 8)   /* weapon wheel (handled by the bridge) */
+#define VKVR_BTN_WHEEL      (1u << 8)   /* right grip: weapon ring (bridge) */
+#define VKVR_BTN_MELEE      (1u << 9)   /* right grip at the right hip: melee
+                                         * weapon while held (bridge decides) */
+#define VKVR_BTN_PACK       (1u << 10)  /* backpack pulled from a shoulder:
+                                         * Sven Co-op's inventory (bridge decides) */
 
 #define VKVR_SLOTS 7        /* wheel without a weapon list: slot1..7 */
 #define VKVR_WHEEL_MAX 32   /* weapons on the wheel (up to 3 rings) */
@@ -75,10 +76,17 @@ struct vkvr_icon {
     uint8_t rgba[VKVR_ICON_W * VKVR_ICON_H * 4];
 };
 
+/* A controller buzz the game asks for: the bridge plays it when seq changes. */
+struct vkvr_haptic {
+    uint32_t seq;
+    float amplitude;            /* 0..1 */
+    float seconds;
+};
+
 struct vkvr_hello {
     uint32_t magic, version;
     uint32_t width, height;     /* game window size = HUD size */
-    uint32_t pid;               /* game process (Windows: handle target) */
+    uint32_t pid;               /* game process (for the log) */
 };
 
 struct vkvr_setup {
@@ -91,7 +99,6 @@ struct vkvr_setup {
     uint32_t mem_size[VKVR_IMAGES];
     uint32_t mem_type_index[VKVR_IMAGES];
     uint8_t device_uuid[16];    /* must match the game's physical device */
-    uint32_t handle[1 + VKVR_IMAGES]; /* Windows: shm, images (game's handles) */
 };
 
 struct vkvr_shm {
@@ -114,8 +121,19 @@ struct vkvr_shm {
     uint32_t select_list;       /* wheel_seq of the list it was picked from */
     /* settings (the game gets no environment) */
     uint32_t smooth_turn;
+    float snap_angle;           /* degrees per snap turn */
+    float turn_speed;           /* smooth turn, degrees per second */
+    float crouch_drop;          /* head this far below standing: duck (m, 0 off) */
+    float height;               /* added to the head height (m) */
+    float use_reach;            /* left hand this far out from the head: use (m, 0 off) */
+    float swing_speed;          /* melee swing: club tip speed that hits (m/s, 0 off) */
+    uint32_t crouch_jump;       /* jump held in the air also ducks */
     float vm_offset[3];         /* viewmodel grip in eye space, game units */
     uint32_t in_use;            /* image the bridge is copying, or VKVR_NONE */
+    /* menus: where the right hand's laser meets the panel, 0..1 from the
+     * top left (valid only while the game shows its cursor) */
+    float cursor[2];
+    uint32_t cursor_valid;
     /* game -> bridge */
     uint32_t frame_seq;         /* odd while being written */
     uint32_t latest;            /* newest finished image, or VKVR_NONE */
@@ -126,6 +144,8 @@ struct vkvr_shm {
     float frame_eye_p[2][3];
     float frame_eye_tan[2][4];
     uint32_t frame_has_hud;
+    uint32_t cursor_mode;       /* the game shows its mouse cursor (a menu) */
+    struct vkvr_haptic haptic[2]; /* 0 left, 1 right hand */
     /* the player's weapons for the wheel (wheel_seq seqlock) */
     uint32_t wheel_seq;
     uint32_t wheel_count;       /* 0: no weapon list, use slot1..7 */

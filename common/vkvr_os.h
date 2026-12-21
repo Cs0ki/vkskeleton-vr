@@ -1,36 +1,11 @@
 /*
  * Platform helpers shared by vkvr-bridge and the game module.
  *
- * Linux:   abstract Unix socket, fds passed with SCM_RIGHTS, memfd shm.
- * Windows: named pipe, NT handles duplicated into the game process,
- *          CreateFileMapping shm.  The same code runs on native Windows and
- *          under Proton, where both processes must share one Wine prefix (so
- *          the game starts the bridge itself; see vkvr_game.c).
+ * Abstract Unix socket, fds passed with SCM_RIGHTS, memfd shm.
  */
 #pragma once
 #include <stdint.h>
 
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-
-#define VKVR_PIPE_NAME "\\\\.\\pipe\\vkvr"
-
-static inline double vkvr_now_s(void)
-{
-    static LARGE_INTEGER freq;
-    LARGE_INTEGER t;
-    if (!freq.QuadPart)
-        QueryPerformanceFrequency(&freq);
-    QueryPerformanceCounter(&t);
-    return (double)t.QuadPart / (double)freq.QuadPart;
-}
-
-static inline void vkvr_sleep_ms(unsigned ms) { Sleep(ms); }
-
-#else /* Linux */
 #include <stddef.h>
 #include <stdio.h>
 #include <string.h>
@@ -64,4 +39,3 @@ static inline void vkvr_sleep_ms(unsigned ms)
     struct timespec ts = {ms / 1000, (long)(ms % 1000) * 1000000L};
     nanosleep(&ts, NULL);
 }
-#endif
