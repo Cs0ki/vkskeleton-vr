@@ -26,7 +26,7 @@
 #include <strings.h>
 
 #define GRIPS_FILE "svencoop/vkvr_grips.cfg"
-#define MAX_GRIPS 256
+#define MAX_GRIPS 512
 #define ENG_ADD_COMMAND 17
 #define ENG_CONSOLE_PRINT 30
 #define ENG_CMD_ARGC 38

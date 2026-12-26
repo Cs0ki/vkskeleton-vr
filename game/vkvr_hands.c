@@ -36,11 +36,11 @@ static void *const *studio_api;        /* engine_studio_api_t */
 
 static int32_t rd(const char *b, long off) { int32_t v; memcpy(&v, b + off, 4); return v; }
 
-/* hand, arm, glove... in the texture name (not "handle") */
+/* hand, arm, glove... in the texture name (not "handle", "farm", "armor"...) */
 int hands_texture(const char *name)
 {
     static const char *const words[] = {"glove", "finger", "knuckle", "sleeve",
-                                        "arm", "view_skin", "remap"};
+                                        "forearm", "view_skin", "remap"};
     char l[64];
     const char *h;
     unsigned i;
@@ -54,6 +54,13 @@ int hands_texture(const char *name)
     for (h = l; (h = strstr(h, "hand")); h += 4)
         if (strncmp(h, "handle", 6))
             return 1;
+    for (h = l; (h = strstr(h, "arm")); h += 3) {
+        if (!strncmp(h, "armor", 5) || !strncmp(h, "armour", 6))
+            continue;
+        if (h > l && (h[-1] == 'f' || h[-1] == 'l' || h[-1] == 'w' || h[-1] == 'h'))
+            continue;
+        return 1;
+    }
     return 0;
 }
 
@@ -155,6 +162,17 @@ int studio_bounds(void *model, float mn[3], float mx[3])
         memcpy(mx, hdr + rd(hdr, 168) + 108, 12);
     }
     return mx[0] > mn[0] && mx[1] > mn[1] && mx[2] > mn[2];
+}
+
+/* Number of sequences in a loaded studio model (0 if unavailable). */
+int studio_numseq(void *model)
+{
+    char *hdr;
+    if (!model || !studio_api || !studio_api[STUDIO_MOD_EXTRADATA] ||
+        !(hdr = ((fn_extradata)studio_api[STUDIO_MOD_EXTRADATA])(model)) ||
+        memcmp(hdr, "IDST", 4))
+        return 0;
+    return rd(hdr, 164);
 }
 
 /* Called each frame with the viewmodel entity's model_t (name[64] first). */

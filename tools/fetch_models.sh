@@ -7,10 +7,15 @@
 #     checked against its SHA-256.
 #
 #   tools/fetch_models.sh [path/to/Sven Co-op]
+#   tools/fetch_models.sh --all [port_vr_models.py args...]
 # Default: the folder above this repository if it holds svencoop/, else
 # Steam's default library.  VKVR_OFFHAND=0 hides the hand without removing it.
 set -euo pipefail
 here="$(cd "$(dirname "$0")/.." && pwd)"
+if [[ "${1:-}" == "--all" ]]; then
+    shift
+    exec python3 "$here/tools/port_vr_models.py" "$@"
+fi
 game="${1:-}"
 if [[ -z "$game" ]]; then
     if [[ -d "$here/../svencoop" ]]; then

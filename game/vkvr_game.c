@@ -42,6 +42,8 @@
 #include "vkvr_offhand.h"
 #include "vkvr_gestures.h"
 #include "vkvr_cursor.h"
+#include "vkvr_scope.h"
+#include "vkvr_vmoverride.h"
 
 #include <errno.h>
 #include <math.h>
@@ -85,6 +87,7 @@ static uint32_t pend_hud;
 
 /* poses the current game frame was rendered with (game thread) */
 static volatile int frame_pose_valid;
+static int view_pose_fresh;
 static float frame_q[4], frame_p[3];
 static float frame_eq[2][4], frame_ep[2][3], frame_tan[2][4];
 static int yaw0_set;
@@ -218,6 +221,7 @@ static void disconnect(const char *why)
     shm = NULL;
     pend_idx = VKVR_NONE;
     frame_pose_valid = 0;
+    view_pose_fresh = 0;
     return_angles(NULL);
     body_ok = 0;
     yaw0_set = 0;
@@ -235,6 +239,9 @@ static void disconnect(const char *why)
     haptics_two_handed(0);
     haptics_attach(NULL);
     offhand_place(NULL, NULL, NULL, 0);
+    scope_clear();
+    vmoverride_reset();
+    weapons_set_vr_scope(0);
     retiring = 1;
     retire_at = frame_no + 4; /* > FRAMES_IN_FLIGHT */
     next_attempt = now_s() + 2.0;
@@ -616,7 +623,24 @@ int vkx_eyes(VkExtent2D *eye_extent, vkx_eye_t eyes[2])
     int e, r, c;
 
     menu_up = cursor_frame(shm); /* game thread, every frame, menus too */
-    if (!shm || !frame_pose_valid || !eye_w)
+    if (!shm || !eye_w)
+        return 0;
+    /* Main menu (no map loaded): V_CalcRefdef/vkx_view does not run, so read
+     * the bridge's current pose directly here so the HUD/menu panel renders. */
+    if (!view_pose_fresh && shm->pose_valid) {
+        uint32_t seq;
+        do {
+            seq = __atomic_load_n(&shm->pose_seq, __ATOMIC_ACQUIRE);
+            memcpy(frame_q, shm->pose_q, sizeof(frame_q));
+            memcpy(frame_p, shm->pose_p, sizeof(frame_p));
+            memcpy(frame_eq, shm->eye_q, sizeof(frame_eq));
+            memcpy(frame_ep, shm->eye_p, sizeof(frame_ep));
+            memcpy(frame_tan, shm->eye_tan, sizeof(frame_tan));
+        } while ((seq & 1) || seq != __atomic_load_n(&shm->pose_seq, __ATOMIC_ACQUIRE));
+        frame_pose_valid = 1;
+    }
+    view_pose_fresh = 0;
+    if (!frame_pose_valid)
         return 0;
     eye_extent->width = eye_w;
     eye_extent->height = eye_h;
@@ -843,6 +867,13 @@ int vkx_viewmodel(float m[16])
         return 0;
     memcpy(m, vm_mat, sizeof(vm_mat));
     return 1;
+}
+
+int vkx_scope(vkx_scope_t *scope)
+{
+    if (!scope || menu_up)
+        return 0;
+    return scope_get(scope);
 }
 
 /* Give the game back the player's own view angles (see aim_lent). */
@@ -1161,6 +1192,8 @@ void vkx_view(float *p)
 
     vrview_register();
     grips_register();
+    scope_register();
+    weapons_set_vr_scope(s && s->pose_valid && scope_enabled());
     haptics_attach(s && s->pose_valid ? s : NULL);
 
     return_angles(p);
@@ -1379,12 +1412,14 @@ void vkx_view(float *p)
     memcpy(frame_ep, ep, sizeof(frame_ep));
     memcpy(frame_tan, tan, sizeof(frame_tan));
     frame_pose_valid = 1;
+    view_pose_fresh = 1;
     memcpy(vr_angles, p + 3, sizeof(vr_angles));
     vr_angles_valid = 1;
 
     /* right hand: aim direction and viewmodel placement */
     vm_valid = 0;
     laser_valid = 0;
+    scope_clear();
     aim_target = 0;
     aim_ent = 0;
     haptics_two_handed(0);
@@ -1449,6 +1484,9 @@ void vkx_view(float *p)
             laser_from[r] = rp[r];
             laser_dir[r] = -m[r][2];
         }
+        vmoverride_apply();
+        scope_update(viewmodel_name(), weapons_current_name(), weapons_fov(),
+                     rp, m, p[15]);
         /* vm = [R | rp] * Rgrip * translate(-grip): the weapon's grip, which
          * sits at `grip` in the game's eye space, goes to the hand, turned
          * by the weapon's correction (vkvr_grips.c; default vm_offset) */

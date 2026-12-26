@@ -15,6 +15,7 @@
 #include "vkvr_offhand.h"
 #include "vkvr_weapons.h"
 #include "vkvr_hands.h"
+#include "vkvr_vmoverride.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -45,29 +46,51 @@ static fn_void real_create_entities;
 static fn_vidinit real_vidinit;
 static _Alignas(16) char ent[4096];
 static void *model;
-static int file_ok = -1, tried, shown;
+static int file_ok = -1, tried, shown, model_nseq;
+/* Model space point where the palm is: default for CSVR's v_hand.mdl;
+ * origin-centered models (Lambda1VR's v_hand_*.mdl) auto-zero to {0,0,0}. */
+static float hand_centre[3] = {10.5f, 4.5f, -4.4f};
+
+static const char *hand_model_path(void)
+{
+    const char *e = getenv("VKVR_OFFHAND_MODEL");
+    return (e && *e) ? e : HAND_MODEL;
+}
 
 static void hand_load(void)
 {
+    const char *path = hand_model_path();
+    float mn[3], mx[3];
+
     if (tried || !studio_ready())
         return;
     tried = 1;
     if (file_ok < 0) {
         /* the engine may stop the game on a model it cannot find: look first */
         long len;
-        void *f = read_game_file(HAND_MODEL, &len);
+        void *f = read_game_file(path, &len);
         file_ok = f != NULL;
         free(f);
         if (!file_ok)
             fprintf(stderr, "vkvr: no %s (tools/fetch_models.sh): no off-hand model\n",
-                    HAND_MODEL);
+                    path);
     }
     if (!file_ok)
         return;
     /* the studio API's Mod_ForName: CL_LoadModel only finds models the
      * server precached */
-    model = studio_load_model(HAND_MODEL);
-    fprintf(stderr, "vkvr: off-hand model %s%s\n", HAND_MODEL, model ? "" : ": load failed");
+    model = studio_load_model(path);
+    if (model) {
+        model_nseq = studio_numseq(model);
+        if (studio_bounds(model, mn, mx) && mn[0] < 0.0f && mx[0] > 0.0f) {
+            hand_centre[0] = hand_centre[1] = hand_centre[2] = 0.0f;
+        } else {
+            hand_centre[0] = 10.5f;
+            hand_centre[1] = 4.5f;
+            hand_centre[2] = -4.4f;
+        }
+    }
+    fprintf(stderr, "vkvr: off-hand model %s%s\n", path, model ? "" : ": load failed");
 }
 
 /* each map: the engine may have dropped client-loaded models */
@@ -76,6 +99,8 @@ static int wrap_vidinit(void)
     tried = 0;
     model = NULL;
     shown = 0;
+    weapons_reset_map();
+    vmoverride_reset();
     return real_vidinit ? real_vidinit() : 1;
 }
 
@@ -103,9 +128,6 @@ void *offhand_client_symbol(const char *name, void *real)
     return NULL;
 }
 
-/* Model space point where the palm is, and where it goes on the hand. */
-static const float HAND_CENTRE[3] = {10.5f, 4.5f, -4.4f};
-
 void offhand_place(const float org[3], const float ax[3][3], const float ang[3], int seq)
 {
     static int hidden = -1;
@@ -122,10 +144,12 @@ void offhand_place(const float org[3], const float ax[3][3], const float ang[3],
     hand_load();
     if (!model)
         return;
+    if (model_nseq > 0 && (seq < 0 || seq >= model_nseq))
+        seq = 0;
     /* origin: the palm centre at org, the model turned to ax */
     for (k = 0; k < 3; k++)
-        o[k] = org[k] - (ax[0][k] * HAND_CENTRE[0] + ax[1][k] * HAND_CENTRE[1] +
-                         ax[2][k] * HAND_CENTRE[2]);
+        o[k] = org[k] - (ax[0][k] * hand_centre[0] + ax[1][k] * hand_centre[1] +
+                         ax[2][k] * hand_centre[2]);
     memcpy(ent + ENT_ORIGIN, o, 12);
     memcpy(ent + ENT_ANGLES, ang, 12);
     memcpy(ent + ENT_CUR + ES_ORIGIN, o, 12);

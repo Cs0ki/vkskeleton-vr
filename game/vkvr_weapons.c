@@ -50,9 +50,11 @@ static fn_initialize real_initialize;
 static fn_txfer real_txfer;
 static fn_msg real_weaponlist, real_health, real_battery, real_saytext, real_custweapon,
     real_weaponspr, real_statustext, real_statusvalue, real_hudtext, real_damage,
-    real_curweapon;
+    real_curweapon, real_setfov;
 typedef int (*fn_hook_event)(const char *name, void *fn);
 static int cur_weapon; /* the weapon in hand (CurWeapon) */
+static int cur_fov = 90; /* server SetFOV (90 = unzoomed) */
+static int suppress_flat_zoom;
 
 static struct {
     char name[64];
@@ -201,9 +203,25 @@ static void set_current(int id)
 {
     if (id > 0 && id < MAX_WEAPONS && id != cur_weapon) {
         cur_weapon = id;
+        cur_fov = 90;
         if (weap[id].known)
             fprintf(stderr, "vkvr: weapon in hand: %s\n", weap[id].name);
     }
+}
+
+/* SetFOV: byte fov (0 or 90 = normal, 18 = sniper, 20 = crossbow, etc.).
+ * While VR optical scope is active, keep the real fov for vkvr_scope.c but
+ * pass 0 (default) to client.so so the 3D weapon model stays visible and the
+ * flat-screen 2D black scope mask does not cover the floating VR HUD. */
+static int msg_setfov(const char *name, int size, void *buf)
+{
+    int fov = size >= 1 ? ((const unsigned char *)buf)[0] : 0;
+    cur_fov = (fov > 0 && fov < 90) ? fov : 90;
+    if (suppress_flat_zoom && cur_fov < 90) {
+        unsigned char z = 0;
+        return real_setfov ? real_setfov(name, 1, &z) : 1;
+    }
+    return real_setfov ? real_setfov(name, size, buf) : 1;
 }
 
 /* Sven: state (byte, bit 1 = current), id (short), clip, clip2 (longs);
@@ -238,6 +256,7 @@ static int hook_user_msg(const char *name, fn_msg fn)
         {"HudText", &real_hudtext, msg_hudtext},
         {"Damage", &real_damage, msg_damage},
         {"CurWeapon", &real_curweapon, msg_curweapon},
+        {"SetFOV", &real_setfov, msg_setfov},
     };
     unsigned i;
     for (i = 0; i < sizeof(m) / sizeof(m[0]); i++)
@@ -511,6 +530,12 @@ void weapons_reset_publish(void)
     changed = 1;
 }
 
+void weapons_reset_map(void)
+{
+    cur_weapon = 0;
+    cur_fov = 90;
+}
+
 int weapons_select(uint32_t list, uint32_t index)
 {
     char c[80];
@@ -532,6 +557,22 @@ int weapons_select(uint32_t list, uint32_t index)
 int weapons_current(void)
 {
     return owned(cur_weapon) ? cur_weapon : 0;
+}
+
+const char *weapons_current_name(void)
+{
+    return (cur_weapon > 0 && cur_weapon < MAX_WEAPONS && weap[cur_weapon].known)
+               ? weap[cur_weapon].name : "";
+}
+
+int weapons_fov(void)
+{
+    return cur_fov;
+}
+
+void weapons_set_vr_scope(int on)
+{
+    suppress_flat_zoom = on != 0;
 }
 
 int weapons_select_id(int id)

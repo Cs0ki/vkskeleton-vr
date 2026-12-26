@@ -10,6 +10,8 @@
 #include "../game/vkvr_offhand.c"
 #include "../game/vkvr_gestures.c"
 #include "../game/vkvr_cursor.c"
+#include "../game/vkvr_scope.c"
+#include "../game/vkvr_vmoverride.c"
 #include <assert.h>
 static char fake_ent[3000];
 static void *fake_get_viewmodel(void) { return fake_ent; }
